@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jacobalberty/authgate/internal/membership"
@@ -43,183 +44,166 @@ func newLogger(w io.Writer) *log.Logger {
 	return log.New(w, "", 0)
 }
 
-// invalidIP is an IP for which fakeDirectory.Lookup fails.
-const invalidIP = "-"
+const (
+	knownIP   = "100.64.0.1" // in the groups admin and "My Group"
+	unknownIP = "100.64.0.2" // needs Wait
+	invalidIP = "-"          // Lookup fails
+)
 
-// fakeDirectory knows the groups of some IPs. Others need Wait, which blocks
-// until release is closed and then fails.
+// fakeDirectory answers for knownIP at once. For other IPs, Wait blocks until
+// release is closed.
 type fakeDirectory struct {
-	groups  map[string][]string
 	release chan struct{}
+	// afterWait is what Wait returns. If it is Unknown, Wait fails.
+	afterWait membership.Answer
+
+	mu     sync.Mutex
+	waited []string // the queries passed to Wait, as "group ip"
 }
 
-func (f fakeDirectory) Lookup(q membership.Query) (membership.Answer, error) {
-	groups, ok := f.groups[string(q.IP)]
-	switch {
-	case string(q.IP) == invalidIP:
-		return membership.Unknown, errors.New("invalid IP")
-	case !ok:
-		return membership.Unknown, nil
-	case slices.Contains(groups, string(q.Group)):
-		return membership.Member, nil
-	default:
+func newFakeDirectory(afterWait membership.Answer) *fakeDirectory {
+	return &fakeDirectory{release: make(chan struct{}), afterWait: afterWait}
+}
+
+func (f *fakeDirectory) Lookup(q membership.Query) (membership.Answer, error) {
+	switch string(q.IP) {
+	case knownIP:
+		if group := string(q.Group); group == "admin" || group == "My Group" {
+			return membership.Member, nil
+		}
 		return membership.NotMember, nil
+	case invalidIP:
+		return membership.Unknown, errors.New("invalid IP")
+	default:
+		return membership.Unknown, nil
 	}
 }
 
-func (f fakeDirectory) Wait(membership.Query) (membership.Answer, error) {
+func (f *fakeDirectory) Wait(q membership.Query) (membership.Answer, error) {
 	<-f.release
-	return membership.Unknown, errors.New("lookup failed")
-}
-
-func newFake() fakeDirectory {
-	return fakeDirectory{
-		groups: map[string][]string{
-			"100.64.0.1": {"admin", "My Group"},
-			"fd00::1":    {"admin"},
-		},
-		release: make(chan struct{}),
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.waited = append(f.waited, string(q.Group)+" "+string(q.IP))
+	if f.afterWait == membership.Unknown {
+		return membership.Unknown, errors.New("lookup failed")
 	}
+	return f.afterWait, nil
 }
 
+// Values for the concurrency argument of newHelper.
+const (
+	noChannels = 0
+	channels   = 10
+)
+
+// serve runs a helper on the input. It returns the replies and what was logged.
+func serve(t *testing.T, dir directory, concurrency int, in io.Reader) (replies, logged string) {
+	t.Helper()
+	var out, errOut syncBuffer
+	if err := newHelper(dir, concurrency, &out, newLogger(&errOut)).serve(in); err != nil {
+		t.Fatal(err)
+	}
+	return out.String(), errOut.String()
+}
+
+// The details of parsing are covered by TestParseRequest.
 func TestServeReplies(t *testing.T) {
 	tests := []struct {
-		name       string
-		concurrent bool
-		in, want   string
+		name        string
+		concurrency int
+		in, want    string
 	}{
-		{"member", false, "admin 100.64.0.1\n", "OK\n"},
-		{"member by IPv6", false, "admin fd00::1\n", "OK\n"},
-		{"not a member", false, "other 100.64.0.1\n", "ERR\n"},
-		{"escaped space", false, "My%20Group 100.64.0.1\n", "OK\n"},
-		{"invalid escape", false, "a%zz 100.64.0.1\n", "BH\n"},
-		{"lookup error", false, "admin 100.64.0.2\n", "BH\n"},
-		{"too few fields", false, "admin\n", "BH\n"},
-		{"too many fields", false, "admin other 100.64.0.1\n", "BH\n"},
-		{"unexpected channel is echoed", false, "0 admin 100.64.0.1\n", "0 BH\n"},
-		{"blank line keeps replies in step", false, "\nadmin 100.64.0.1\n", "BH\nOK\n"},
-		{"no trailing newline", false, "admin 100.64.0.1", "OK\n"},
-		{"no input", false, "", ""},
+		{"member", noChannels, "admin 100.64.0.1\n", "OK\n"},
+		{"not a member", noChannels, "other 100.64.0.1\n", "ERR\n"},
+		{"escaped group", noChannels, "My%20Group 100.64.0.1\n", "OK\n"},
+		{"lookup error", noChannels, "admin -\n", "BH\n"},
+		{"error after waiting", noChannels, "admin 100.64.0.2\n", "BH\n"},
+		{"malformed", noChannels, "admin\n", "BH\n"},
+		{"unexpected channel is echoed", noChannels, "0 admin 100.64.0.1\n", "0 BH\n"},
+		{"blank line keeps replies in step", noChannels, "\nadmin 100.64.0.1\n", "BH\nOK\n"},
+		{"no trailing newline", noChannels, "admin 100.64.0.1", "OK\n"},
+		{"no input", noChannels, "", ""},
 
-		{"channel member", true, "7 My%20Group 100.64.0.1\n", "7 OK\n"},
-		{"channel not a member", true, "0 other 100.64.0.1\n", "0 ERR\n"},
-		{"channel lookup error", true, "12 admin 100.64.0.2\n", "12 BH\n"},
-		{"channel invalid escape", true, "3 a%zz 100.64.0.1\n", "3 BH\n"},
-		{"channel too few fields", true, "3 admin\n", "3 BH\n"},
-		{"channel missing", true, "admin 100.64.0.1\n", "BH\n"},
+		{"channel, member", channels, "7 admin 100.64.0.1\n", "7 OK\n"},
+		{"channel, not a member", channels, "0 other 100.64.0.1\n", "0 ERR\n"},
+		{"channel, lookup error", channels, "12 admin -\n", "12 BH\n"},
+		{"channel, error after waiting", channels, "12 admin 100.64.0.2\n", "12 BH\n"},
+		{"channel, malformed", channels, "3 admin\n", "3 BH\n"},
+		{"channel missing", channels, "admin 100.64.0.1\n", "BH\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := newFake()
+			dir := newFakeDirectory(membership.Unknown)
 			close(dir.release)
-			var out, errOut syncBuffer
-			concurrency := 0
-			if tt.concurrent {
-				concurrency = 10
+			got, logged := serve(t, dir, tt.concurrency, strings.NewReader(tt.in))
+			if got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
 			}
-			h := newHelper(dir, concurrency, &out, newLogger(&errOut))
-			if err := h.serve(strings.NewReader(tt.in)); err != nil {
-				t.Fatal(err)
-			}
-			if out.String() != tt.want {
-				t.Errorf("got %q, want %q", out.String(), tt.want)
-			}
-			if logged := errOut.String() != ""; logged != strings.Contains(tt.want, "BH") {
-				t.Errorf("unexpected error output %q", errOut.String())
+			if wantLog := strings.Contains(tt.want, "BH"); wantLog != (logged != "") {
+				t.Errorf("unexpected log %q", logged)
 			}
 		})
 	}
 }
 
 func TestLookupErrorIsAnsweredWithoutWaiting(t *testing.T) {
-	var out, errOut syncBuffer
-	h := newHelper(newFake(), 0, &out, newLogger(&errOut)) // Wait would block forever
-	if err := h.serve(strings.NewReader("admin " + invalidIP + "\n")); err != nil {
-		t.Fatal(err)
-	}
-	if want := "BH\n"; out.String() != want {
-		t.Errorf("got %q, want %q", out.String(), want)
+	dir := newFakeDirectory(membership.Unknown) // never released
+	got, _ := serve(t, dir, noChannels, strings.NewReader("admin "+invalidIP+"\n"))
+	if want := "BH\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
 func TestSlowLookupDoesNotBlockChannels(t *testing.T) {
-	dir := newFake()
-	var out, errOut syncBuffer
-	h := newHelper(dir, 10, &out, newLogger(&errOut))
-	in, input := io.Pipe()
-	served := make(chan error)
-	go func() { served <- h.serve(in) }()
+	synctest.Test(t, func(t *testing.T) {
+		dir := newFakeDirectory(membership.Member)
+		var out syncBuffer
+		h := newHelper(dir, channels, &out, newLogger(io.Discard))
+		in, input := io.Pipe()
+		served := make(chan error, 1)
+		go func() { served <- h.serve(in) }()
 
-	io.WriteString(input, "10 admin 100.64.0.2\n")
-	io.WriteString(input, "11 admin 100.64.0.1\n12 other 100.64.0.1\n")
-	const fast = "11 OK\n12 ERR\n"
-	for deadline := time.Now().Add(5 * time.Second); out.String() != fast; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("got %q, want %q", out.String(), fast)
+		io.WriteString(input, "10 admin "+unknownIP+"\n")
+		io.WriteString(input, "11 admin "+knownIP+"\n12 other "+knownIP+"\n")
+		synctest.Wait()
+		if got, want := out.String(), "11 OK\n12 ERR\n"; got != want {
+			t.Errorf("before the slow lookup ends: got %q, want %q", got, want)
 		}
-	}
 
-	// The pending request is still answered after the end of the input.
-	input.Close()
-	close(dir.release)
-	if err := <-served; err != nil {
-		t.Fatal(err)
-	}
-	if want := fast + "10 BH\n"; out.String() != want {
-		t.Errorf("got %q, want %q", out.String(), want)
-	}
-}
-
-// recordingDirectory never knows an answer at once, and records the requests it
-// sees when release is closed.
-type recordingDirectory struct {
-	release chan struct{}
-	mu      sync.Mutex
-	seen    []string
-}
-
-func (r *recordingDirectory) Lookup(membership.Query) (membership.Answer, error) {
-	return membership.Unknown, nil
-}
-
-func (r *recordingDirectory) Wait(q membership.Query) (membership.Answer, error) {
-	<-r.release
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.seen = append(r.seen, string(q.Group)+" "+string(q.IP))
-	return membership.Member, nil
+		// The pending request is still answered after the end of the input.
+		input.Close()
+		synctest.Wait()
+		close(dir.release)
+		if err := <-served; err != nil {
+			t.Fatal(err)
+		}
+		if got, want := out.String(), "11 OK\n12 ERR\n10 OK\n"; got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
 }
 
 // TestWaitingRequestsAreNotOverwritten sends more input than the read buffer
 // holds while the first requests are still waiting.
 func TestWaitingRequestsAreNotOverwritten(t *testing.T) {
 	const requests = 1000
-	var in strings.Builder
-	var want, wantOut []string
+	var in, wantReplies, wantWaited []string
 	for i := range requests {
-		fmt.Fprintf(&in, "%d group%d 100.64.0.%d\n", i, i, i%250)
-		want = append(want, fmt.Sprintf("group%d 100.64.0.%d", i, i%250))
-		wantOut = append(wantOut, fmt.Sprintf("%d OK\n", i))
+		query := fmt.Sprintf("group%d 10.0.0.%d", i, i%250)
+		in = append(in, fmt.Sprintf("%d %s\n", i, query))
+		wantWaited = append(wantWaited, query)
+		wantReplies = append(wantReplies, fmt.Sprintf("%d OK\n", i))
 	}
-	dir := &recordingDirectory{release: make(chan struct{})}
-	var out, errOut syncBuffer
-	h := newHelper(dir, requests, &out, newLogger(&errOut))
-	// Closed once all input has been read.
-	source := io.MultiReader(strings.NewReader(in.String()), closeOnRead(dir.release))
-	if err := h.serve(source); err != nil {
-		t.Fatal(err)
-	}
+	dir := newFakeDirectory(membership.Member)
+	// Released once all input has been read.
+	source := io.MultiReader(strings.NewReader(strings.Join(in, "")), closeOnRead(dir.release))
+	got, _ := serve(t, dir, requests, source)
 
-	got := strings.SplitAfter(strings.TrimSuffix(out.String(), "\n"), "\n")
-	got[len(got)-1] += "\n"
-	for _, s := range [][]string{want, wantOut, got, dir.seen} {
-		slices.Sort(s)
+	if !equalUnordered(slices.Collect(strings.Lines(got)), wantReplies) {
+		t.Error("channels were changed while waiting")
 	}
-	if !slices.Equal(dir.seen, want) {
-		t.Error("requests were changed while waiting")
-	}
-	if !slices.Equal(got, wantOut) {
-		t.Error("channel IDs were changed while waiting")
+	if !equalUnordered(dir.waited, wantWaited) {
+		t.Error("queries were changed while waiting")
 	}
 }
 
@@ -231,22 +215,24 @@ func (c closeOnRead) Read([]byte) (int, error) {
 	return 0, io.EOF
 }
 
+func equalUnordered(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
+}
+
 // TestMoreChannelsThanConfigured checks that all requests are still answered.
 func TestMoreChannelsThanConfigured(t *testing.T) {
-	dir := newFake()
-	var out, errOut syncBuffer
-	h := newHelper(dir, 2, &out, newLogger(&errOut))
-	time.AfterFunc(20*time.Millisecond, func() { close(dir.release) })
-	if err := h.serve(strings.NewReader(strings.Repeat("7 admin 100.64.0.2\n", 20))); err != nil {
-		t.Fatal(err)
-	}
-	if want := strings.Repeat("7 BH\n", 20); out.String() != want {
-		t.Errorf("got %q, want %q", out.String(), want)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		dir := newFakeDirectory(membership.Member)
+		time.AfterFunc(time.Second, func() { close(dir.release) })
+		got, _ := serve(t, dir, 2, strings.NewReader(strings.Repeat("7 admin "+unknownIP+"\n", 20)))
+		if want := strings.Repeat("7 OK\n", 20); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
 }
 
 func TestServeReportsOversizedLine(t *testing.T) {
-	h := newHelper(newFake(), 0, io.Discard, newLogger(io.Discard))
+	h := newHelper(newFakeDirectory(membership.Unknown), noChannels, io.Discard, newLogger(io.Discard))
 	if err := h.serve(strings.NewReader(strings.Repeat("a", 70_000) + "\n")); err == nil {
 		t.Fatal("expected an error")
 	}
@@ -257,8 +243,8 @@ type brokenWriter struct{}
 func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestServeReportsWriteError(t *testing.T) {
-	h := newHelper(newFake(), 0, brokenWriter{}, newLogger(io.Discard))
-	if err := h.serve(strings.NewReader("admin 100.64.0.1\n")); !errors.Is(err, io.ErrClosedPipe) {
+	h := newHelper(newFakeDirectory(membership.Unknown), noChannels, brokenWriter{}, newLogger(io.Discard))
+	if err := h.serve(strings.NewReader("admin " + knownIP + "\n")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -293,10 +279,9 @@ func TestRun(t *testing.T) {
 	if err := run([]string{file}, in, &out, newLogger(&errOut)); err != nil {
 		t.Fatal(err)
 	}
-	got := strings.SplitAfter(out.String(), "\n")
-	slices.Sort(got) // channels may be answered in any order
-	if want := []string{"", "0 OK\n", "1 ERR\n"}; !slices.Equal(got, want) {
-		t.Errorf("got %q, want %q (stderr %q)", got, want, errOut.String())
+	got := slices.Collect(strings.Lines(out.String()))
+	if want := []string{"0 OK\n", "1 ERR\n"}; !equalUnordered(got, want) {
+		t.Errorf("got %q, want %q (log %q)", got, want, errOut.String())
 	}
 }
 

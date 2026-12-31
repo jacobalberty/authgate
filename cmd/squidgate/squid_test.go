@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -80,77 +81,110 @@ http_access allow spaced
 http_access deny all
 `
 
-type squid struct {
-	t      *testing.T
-	proxy  *url.URL
-	origin string
-	dir    string
-	exited chan struct{}
-	// apiDown makes the NetBird API fail.
-	apiDown atomic.Bool
-	// peers is what the NetBird API returns.
-	peers atomic.Pointer[string]
+// aclOptions are options of external_acl_type that match a concurrency setting
+// of the helper.
+const (
+	withoutChannels = "children-max=2"
+	withChannels    = "concurrency=50 children-max=1"
+)
+
+type squidSetup struct {
+	aclOptions  string
+	concurrency int
+	// peers is what the NetBird API returns. The default is peersJSON.
+	peers string
+	// apiDown makes the NetBird API fail until squid.apiDown is changed.
+	apiDown bool
 }
 
-// startSquid runs Squid with these options for external_acl_type, and a helper
-// configured with this concurrency.
-func startSquid(t *testing.T, options string, concurrency int, apiDown bool) *squid {
+type squid struct {
+	t       *testing.T
+	proxy   *url.URL
+	origin  string
+	dir     string
+	exited  chan struct{}
+	apiDown atomic.Bool
+}
+
+// startSquid runs Squid with a helper that uses a fake NetBird API.
+func startSquid(t *testing.T, setup squidSetup) *squid {
 	t.Helper()
 	s := &squid{t: t, dir: t.TempDir(), exited: make(chan struct{})}
-	s.apiDown.Store(apiDown)
-	s.peers.Store(new(peersJSON))
-
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if s.apiDown.Load() {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		io.WriteString(w, *s.peers.Load())
-	}))
-	t.Cleanup(api.Close)
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	s.apiDown.Store(setup.apiDown)
+	api := s.startAPI(cmp.Or(setup.peers, peersJSON))
+	s.origin = startServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		io.WriteString(w, "origin")
-	}))
-	t.Cleanup(origin.Close)
-	s.origin = origin.URL
+	})
 
-	self, err := os.Executable()
+	config, err := json.Marshal(configFile{RootEndpoint: api, Token: "t", Concurrency: setup.concurrency})
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := json.Marshal(configFile{RootEndpoint: api.URL, Token: "t", Concurrency: concurrency})
+	s.write("squidgate.json", string(config))
+	helper, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	port := freePort(t)
 	s.proxy = &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
-	s.write("squidgate.json", string(config))
-	conf := s.write("squid.conf", fmt.Sprintf(squidConf, port, s.dir, options, self))
+	s.run(s.write("squid.conf", fmt.Sprintf(squidConf, port, s.dir, setup.aclOptions, helper)))
+	s.waitUntilListening()
+	return s
+}
 
+func startServer(t *testing.T, h http.HandlerFunc) string {
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func (s *squid) startAPI(peers string) string {
+	return startServer(s.t, func(w http.ResponseWriter, _ *http.Request) {
+		if s.apiDown.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		io.WriteString(w, peers)
+	})
+}
+
+func (s *squid) run(conf string) {
+	s.t.Helper()
 	cmd := exec.Command("squid", "-N", "-f", conf)
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
 	go func() {
 		cmd.Wait()
 		close(s.exited)
 	}()
-	t.Cleanup(func() {
+	s.t.Cleanup(func() {
 		cmd.Process.Kill()
 		<-s.exited
-		if t.Failed() {
-			t.Logf("cache.log:\n%s", s.log())
+		if s.t.Failed() {
+			s.t.Logf("cache.log:\n%s", s.log())
 		}
 	})
+}
 
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if c, err := net.Dial("tcp", s.proxy.Host); err == nil {
-			c.Close()
-			return s
+func (s *squid) waitUntilListening() {
+	s.t.Helper()
+	s.eventually("Squid did not start", func() bool {
+		c, err := net.Dial("tcp", s.proxy.Host)
+		if err != nil {
+			return false
 		}
+		c.Close()
+		return true
+	})
+}
+
+func (s *squid) eventually(failure string, condition func() bool) {
+	s.t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !condition(); time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("Squid did not start")
+			s.t.Fatal(failure)
 		}
 	}
 }
@@ -203,6 +237,14 @@ func (s *squid) expect(from, path string, want int) {
 	}
 }
 
+// expectLog checks that cache.log explains why access was denied.
+func (s *squid) expectLog(want string) {
+	s.t.Helper()
+	if !strings.Contains(s.log(), want) {
+		s.t.Errorf("cache.log does not contain %q", want)
+	}
+}
+
 func (s *squid) expectRunning() {
 	s.t.Helper()
 	select {
@@ -222,18 +264,13 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-const withChannels = "concurrency=50 children-max=1"
-
 func TestSquid(t *testing.T) {
-	for name, tt := range map[string]struct {
-		options     string
-		concurrency int
-	}{
-		"without concurrency": {"children-max=2", 0},
-		"with concurrency":    {withChannels, 50},
+	for name, setup := range map[string]squidSetup{
+		"without concurrency": {aclOptions: withoutChannels},
+		"with concurrency":    {aclOptions: withChannels, concurrency: 50},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := startSquid(t, tt.options, tt.concurrency, false)
+			s := startSquid(t, setup)
 			s.expect(openPeer, allowRules, http.StatusOK)
 			s.expect(blockedPeer, allowRules, http.StatusForbidden)
 			s.expect(spacePeer, allowRules, http.StatusOK)
@@ -247,7 +284,7 @@ func TestSquid(t *testing.T) {
 }
 
 func TestSquidParallel(t *testing.T) {
-	s := startSquid(t, withChannels, 50, false)
+	s := startSquid(t, squidSetup{aclOptions: withChannels, concurrency: 50})
 	var wg sync.WaitGroup
 	for range 20 {
 		wg.Go(func() {
@@ -264,20 +301,17 @@ func TestSquidParallel(t *testing.T) {
 // TestSquidAPIFailure checks that a failing lookup neither allows a request nor
 // is remembered once the API works again.
 func TestSquidAPIFailure(t *testing.T) {
-	s := startSquid(t, withChannels, 50, true)
+	s := startSquid(t, squidSetup{aclOptions: withChannels, concurrency: 50, apiDown: true})
 	s.expect(openPeer, allowRules, http.StatusForbidden)
 	s.expect(blockedPeer, allowRules, http.StatusForbidden)
 	s.expect(blockedPeer, denyOnly, http.StatusForbidden)
+	s.expectLog("500 Internal Server Error")
 
 	s.apiDown.Store(false)
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		if got, _ := s.get(openPeer, allowRules); got == http.StatusOK {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("access did not recover")
-		}
-	}
+	s.eventually("access did not recover", func() bool {
+		status, _ := s.get(openPeer, allowRules)
+		return status == http.StatusOK
+	})
 	s.expect(blockedPeer, allowRules, http.StatusForbidden)
 	s.expectRunning()
 }
@@ -290,12 +324,10 @@ func TestSquidRestrictedToken(t *testing.T) {
 		"only own peers": `[{"ip":"127.0.0.9","groups":[]}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := startSquid(t, withChannels, 50, true)
-			s.peers.Store(&peers)
-			s.apiDown.Store(false)
-			time.Sleep(1500 * time.Millisecond) // the failed first load is retried after 1s
+			s := startSquid(t, squidSetup{aclOptions: withChannels, concurrency: 50, peers: peers})
 			s.expect(blockedPeer, denyOnly, http.StatusForbidden)
 			s.expect(openPeer, allowRules, http.StatusForbidden)
+			s.expectLog("no peers with groups")
 			s.expectRunning()
 		})
 	}
@@ -304,21 +336,16 @@ func TestSquidRestrictedToken(t *testing.T) {
 // TestSquidConcurrencyMismatch turns concurrency on in only one of the two
 // configs. Squid aborts if a reply lacks the channel ID it expects.
 func TestSquidConcurrencyMismatch(t *testing.T) {
-	for name, tt := range map[string]struct {
-		options     string
-		concurrency int
-	}{
-		"only in Squid":  {withChannels, 0},
-		"only in helper": {"children-max=1", 50},
+	for name, setup := range map[string]squidSetup{
+		"only in Squid":  {aclOptions: withChannels},
+		"only in helper": {aclOptions: withoutChannels, concurrency: 50},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := startSquid(t, tt.options, tt.concurrency, false)
+			s := startSquid(t, setup)
 			s.expect(openPeer, allowRules, http.StatusForbidden)
 			s.expect(openPeer, allowRules, http.StatusForbidden)
+			s.expectLog("concurrency")
 			s.expectRunning()
-			if !strings.Contains(s.log(), "concurrency") {
-				t.Error("cache.log does not explain the problem")
-			}
 		})
 	}
 }
