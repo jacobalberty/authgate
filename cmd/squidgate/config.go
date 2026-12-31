@@ -13,83 +13,97 @@ import (
 	"github.com/jacobalberty/authgate/internal/client/peers"
 )
 
-// Config is the content of the JSON configuration file.
-type Config struct {
-	RootEndpoint string `json:"root_endpoint"`
-	Token        string `json:"token"`
-	// AllowInsecureHTTP permits sending the token over plain HTTP to a host
-	// other than this one.
-	AllowInsecureHTTP bool `json:"allow_insecure_http,omitempty"`
-	// Concurrency is the value of concurrency= in external_acl_type, or 0 if
-	// that is not set.
-	Concurrency int `json:"concurrency,omitempty"`
-	// TTL is how long peer data may be used, as a duration such as "30s".
-	TTL string `json:"ttl,omitempty"`
-}
-
 const minTTL = 10 * time.Second
 
-// ttl must only be used on a validated config.
-func (c *Config) ttl() time.Duration {
-	if c.TTL == "" {
-		return peers.DefaultTTL
-	}
-	d, _ := time.ParseDuration(c.TTL)
-	return d
+// settings is a valid configuration.
+type settings struct {
+	endpoint *url.URL
+	token    string
+	// concurrency is the number of channels Squid uses, or 0 for none.
+	concurrency int
+	ttl         time.Duration
 }
 
-// loadConfig reads and validates the configuration file.
-func loadConfig(filename string) (*Config, error) {
-	if filename == "" {
-		return nil, errors.New("config file name is empty")
-	}
+// configFile is the JSON configuration file. The settings are documented in
+// docs/squidgate.md.
+type configFile struct {
+	RootEndpoint      string `json:"root_endpoint"`
+	Token             string `json:"token"`
+	AllowInsecureHTTP bool   `json:"allow_insecure_http,omitempty"`
+	Concurrency       int    `json:"concurrency,omitempty"`
+	TTL               string `json:"ttl,omitempty"`
+}
+
+func loadSettings(filename string) (settings, error) {
 	data, err := os.ReadFile(filename)
 	if err != nil {
-		return nil, fmt.Errorf("error reading config file: %w", err)
+		return settings{}, fmt.Errorf("error reading config file: %w", err)
 	}
-	var config Config
-	if err := json.Unmarshal(data, &config); err != nil {
-		return nil, fmt.Errorf("error decoding config file %s: %w", filename, err)
+	var file configFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		return settings{}, fmt.Errorf("error decoding config file %s: %w", filename, err)
 	}
-	if err := config.validate(); err != nil {
-		return nil, fmt.Errorf("invalid config file %s: %w", filename, err)
+	s, err := file.parse()
+	if err != nil {
+		return settings{}, fmt.Errorf("invalid config file %s: %w", filename, err)
 	}
-	return &config, nil
+	return s, nil
 }
 
-func (c *Config) validate() error {
-	// Errors must not contain the token, they end up in Squid's cache.log.
-	if c.Token == "" {
+// parse checks and converts the settings. Its errors must not contain the token,
+// because they end up in Squid's cache.log.
+func (f configFile) parse() (settings, error) {
+	if err := checkToken(f.Token); err != nil {
+		return settings{}, err
+	}
+	endpoint, err := parseEndpoint(f.RootEndpoint, f.AllowInsecureHTTP)
+	if err != nil {
+		return settings{}, err
+	}
+	if f.Concurrency < 0 {
+		return settings{}, errors.New("concurrency must not be negative")
+	}
+	ttl, err := parseTTL(f.TTL)
+	if err != nil {
+		return settings{}, err
+	}
+	return settings{
+		endpoint:    endpoint,
+		token:       f.Token,
+		concurrency: f.Concurrency,
+		ttl:         ttl,
+	}, nil
+}
+
+func checkToken(token string) error {
+	if token == "" {
 		return errors.New("token is not set")
 	}
-	if strings.ContainsFunc(c.Token, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
+	if strings.ContainsFunc(token, func(r rune) bool { return r <= ' ' || r >= 0x7f }) {
 		return errors.New("token contains whitespace or invalid characters")
 	}
-	if c.RootEndpoint == "" {
-		return errors.New("root_endpoint is not set")
+	return nil
+}
+
+func parseEndpoint(endpoint string, allowInsecureHTTP bool) (*url.URL, error) {
+	if endpoint == "" {
+		return nil, errors.New("root_endpoint is not set")
 	}
-	u, err := url.Parse(c.RootEndpoint)
+	u, err := url.Parse(endpoint)
 	if err != nil {
-		return errors.New("root_endpoint is not a valid URL")
+		// Not err itself, which has the URL and any password in it.
+		return nil, errors.New("root_endpoint is not a valid URL")
 	}
 	if u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return errors.New("root_endpoint must be an https:// URL")
+		return nil, errors.New("root_endpoint must be an https:// URL")
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("root_endpoint must not contain credentials, a query or a fragment")
+		return nil, errors.New("root_endpoint must not contain credentials, a query or a fragment")
 	}
-	if u.Scheme == "http" && !c.AllowInsecureHTTP && !isLoopback(u.Hostname()) {
-		return errors.New("root_endpoint uses plain http, which exposes the token; use https or set allow_insecure_http to true")
+	if u.Scheme == "http" && !allowInsecureHTTP && !isLoopback(u.Hostname()) {
+		return nil, errors.New("root_endpoint uses plain http, which exposes the token; use https or set allow_insecure_http to true")
 	}
-	if c.Concurrency < 0 {
-		return errors.New("concurrency must not be negative")
-	}
-	if c.TTL != "" {
-		if d, err := time.ParseDuration(c.TTL); err != nil || d < minTTL {
-			return fmt.Errorf("ttl must be a duration of at least %v, such as \"30s\"", minTTL)
-		}
-	}
-	return nil
+	return u, nil
 }
 
 func isLoopback(host string) bool {
@@ -98,4 +112,15 @@ func isLoopback(host string) bool {
 	}
 	ip, err := netip.ParseAddr(host)
 	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func parseTTL(ttl string) (time.Duration, error) {
+	if ttl == "" {
+		return peers.DefaultTTL, nil
+	}
+	d, err := time.ParseDuration(ttl)
+	if err != nil || d < minTTL {
+		return 0, fmt.Errorf("ttl must be a duration of at least %v, such as \"30s\"", minTTL)
+	}
+	return d, nil
 }

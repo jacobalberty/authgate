@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,6 +36,10 @@ func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+func newLogger(w io.Writer) *log.Logger {
+	return log.New(w, "", 0)
 }
 
 // invalidIP is an IP for which fakeDirectory.Lookup fails.
@@ -110,8 +116,7 @@ func TestServeReplies(t *testing.T) {
 			if tt.concurrent {
 				concurrency = 10
 			}
-			h := newHelper(concurrency, &out, &errOut)
-			h.dir = dir
+			h := newHelper(dir, concurrency, &out, newLogger(&errOut))
 			if err := h.serve(strings.NewReader(tt.in)); err != nil {
 				t.Fatal(err)
 			}
@@ -127,8 +132,7 @@ func TestServeReplies(t *testing.T) {
 
 func TestLookupErrorIsAnsweredWithoutWaiting(t *testing.T) {
 	var out, errOut syncBuffer
-	h := newHelper(0, &out, &errOut)
-	h.dir = newFake() // Wait would block forever
+	h := newHelper(newFake(), 0, &out, newLogger(&errOut)) // Wait would block forever
 	if err := h.serve(strings.NewReader("admin " + invalidIP + "\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -140,8 +144,7 @@ func TestLookupErrorIsAnsweredWithoutWaiting(t *testing.T) {
 func TestSlowLookupDoesNotBlockChannels(t *testing.T) {
 	dir := newFake()
 	var out, errOut syncBuffer
-	h := newHelper(10, &out, &errOut)
-	h.dir = dir
+	h := newHelper(dir, 10, &out, newLogger(&errOut))
 	in, input := io.Pipe()
 	served := make(chan error)
 	go func() { served <- h.serve(in) }()
@@ -199,8 +202,7 @@ func TestWaitingRequestsAreNotOverwritten(t *testing.T) {
 	}
 	dir := &recordingDirectory{release: make(chan struct{})}
 	var out, errOut syncBuffer
-	h := newHelper(requests, &out, &errOut)
-	h.dir = dir
+	h := newHelper(dir, requests, &out, newLogger(&errOut))
 	// Closed once all input has been read.
 	source := io.MultiReader(strings.NewReader(in.String()), closeOnRead(dir.release))
 	if err := h.serve(source); err != nil {
@@ -232,8 +234,7 @@ func (c closeOnRead) Read([]byte) (int, error) {
 func TestMoreChannelsThanConfigured(t *testing.T) {
 	dir := newFake()
 	var out, errOut syncBuffer
-	h := newHelper(2, &out, &errOut)
-	h.dir = dir
+	h := newHelper(dir, 2, &out, newLogger(&errOut))
 	time.AfterFunc(20*time.Millisecond, func() { close(dir.release) })
 	if err := h.serve(strings.NewReader(strings.Repeat("7 admin 100.64.0.2\n", 20))); err != nil {
 		t.Fatal(err)
@@ -244,8 +245,7 @@ func TestMoreChannelsThanConfigured(t *testing.T) {
 }
 
 func TestServeReportsOversizedLine(t *testing.T) {
-	h := newHelper(0, io.Discard, io.Discard)
-	h.dir = newFake()
+	h := newHelper(newFake(), 0, io.Discard, newLogger(io.Discard))
 	if err := h.serve(strings.NewReader(strings.Repeat("a", 70_000) + "\n")); err == nil {
 		t.Fatal("expected an error")
 	}
@@ -256,35 +256,40 @@ type brokenWriter struct{}
 func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestServeReportsWriteError(t *testing.T) {
-	h := newHelper(0, brokenWriter{}, io.Discard)
-	h.dir = newFake()
+	h := newHelper(newFake(), 0, brokenWriter{}, newLogger(io.Discard))
 	if err := h.serve(strings.NewReader("admin 100.64.0.1\n")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("got %v", err)
 	}
 }
 
-func newAPI(tb testing.TB) string {
+func newAPI(tb testing.TB) *httptest.Server {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte(`[{"ip":"100.64.0.10","groups":[{"name":"All"},{"name":"My Group"}]}]`))
 	}))
 	tb.Cleanup(srv.Close)
-	return srv.URL
+	return srv
 }
 
-// TestStart covers the path from config file to reply.
-func TestStart(t *testing.T) {
-	cfg, err := json.Marshal(Config{RootEndpoint: newAPI(t), Token: "t", Concurrency: 10})
+func writeConfig(t *testing.T, config configFile) string {
+	t.Helper()
+	data, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(t.TempDir(), "squidgate.json")
-	if err := os.WriteFile(file, cfg, 0o600); err != nil {
+	if err := os.WriteFile(file, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return file
+}
+
+// TestRun covers the path from config file to reply.
+func TestRun(t *testing.T) {
+	file := writeConfig(t, configFile{RootEndpoint: newAPI(t).URL, Token: "t", Concurrency: 10})
 
 	var out, errOut syncBuffer
 	in := strings.NewReader("0 My%20Group 100.64.0.10\n1 My%20Group 100.64.0.1\n")
-	if err := start(in, &out, &errOut, []string{file}); err != nil {
+	if err := run([]string{file}, in, &out, newLogger(&errOut)); err != nil {
 		t.Fatal(err)
 	}
 	got := strings.SplitAfter(out.String(), "\n")
@@ -294,19 +299,41 @@ func TestStart(t *testing.T) {
 	}
 }
 
+func TestRunLoadsPeersBeforeTheFirstRequest(t *testing.T) {
+	called := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called <- struct{}{}
+	}))
+	defer srv.Close()
+	file := writeConfig(t, configFile{RootEndpoint: srv.URL, Token: "t"})
+
+	in, input := io.Pipe()
+	done := make(chan error)
+	go func() { done <- run([]string{file}, in, io.Discard, newLogger(io.Discard)) }()
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Error("peers were not loaded")
+	}
+	input.Close()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
+
 // newLoaded returns a helper using a real directory that has been loaded.
 func newLoaded(tb testing.TB) *helper {
-	h := newHelper(10, io.Discard, io.Discard)
-	dir, err := peers.NewDirectory(newAPI(tb), "t", time.Hour, h.logf)
+	endpoint, err := url.Parse(newAPI(tb).URL)
 	if err != nil {
 		tb.Fatal(err)
 	}
+	logger := newLogger(io.Discard)
+	dir := peers.NewDirectory(peers.NewClient(endpoint, "t"), time.Hour, logger)
 	q := peers.Query{Group: []byte("My Group"), IP: []byte("100.64.0.10")}
 	if got, err := dir.Wait(q); got != peers.Member || err != nil {
 		tb.Fatal(got, err)
 	}
-	h.dir = dir
-	return h
+	return newHelper(dir, 10, io.Discard, logger)
 }
 
 func TestHandleDoesNotAllocate(t *testing.T) {

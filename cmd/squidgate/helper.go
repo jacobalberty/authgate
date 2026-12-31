@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"log"
 	"sync"
 
 	"github.com/jacobalberty/authgate/internal/client/peers"
@@ -22,7 +23,7 @@ type helper struct {
 	concurrent bool
 	// waiting limits how many requests wait for the API at the same time.
 	waiting chan struct{}
-	errOut  io.Writer
+	logger  *log.Logger
 
 	pending sync.WaitGroup
 
@@ -32,14 +33,15 @@ type helper struct {
 	writeErr error
 }
 
-// newHelper returns a helper without a directory, which must be set before use.
-// concurrency is the number of channels Squid uses, or 0 for none.
-func newHelper(concurrency int, out, errOut io.Writer) *helper {
+// newHelper returns a helper that writes replies to out. concurrency is the
+// number of channels Squid uses, or 0 for none.
+func newHelper(dir directory, concurrency int, out io.Writer, logger *log.Logger) *helper {
 	return &helper{
+		dir:        dir,
 		concurrent: concurrency > 0,
 		waiting:    make(chan struct{}, concurrency),
 		out:        out,
-		errOut:     errOut,
+		logger:     logger,
 	}
 }
 
@@ -97,7 +99,7 @@ func (h *helper) waitAsync(req request) {
 
 func (h *helper) reply(channel []byte, membership peers.Membership, err error) {
 	if err != nil {
-		h.logf("error checking group: %v", err)
+		h.logger.Printf("error checking group: %v", err)
 		membership = peers.Unknown
 	}
 
@@ -107,9 +109,4 @@ func (h *helper) reply(channel []byte, membership peers.Membership, err error) {
 	if _, err := h.out.Write(h.buf); err != nil && h.writeErr == nil {
 		h.writeErr = fmt.Errorf("error writing reply: %w", err)
 	}
-}
-
-func (h *helper) logf(format string, args ...any) {
-	// One write per message, so that concurrent messages do not mix.
-	io.WriteString(h.errOut, "squidgate: "+fmt.Sprintf(format, args...)+"\n")
 }

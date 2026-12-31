@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,13 +20,23 @@ const (
 
 var errNoData = errors.New("no current peer data")
 
+// Source provides the peers of a NetBird account. It is implemented by Client.
+type Source interface {
+	Peers(context.Context) ([]Peer, error)
+}
+
+// Logger is implemented by log.Logger. It may be used from any goroutine.
+type Logger interface {
+	Printf(format string, args ...any)
+}
+
 // Directory answers group lookups from a copy of all peers held in memory.
 //
 // There is no background polling: a lookup that finds the copy older than half
 // its TTL starts a refresh, so an idle Directory makes no API calls.
 type Directory struct {
-	fetch func(context.Context) (map[string]*peer, error)
-	logf  func(format string, args ...any)
+	source Source
+	logger Logger
 
 	// ttl is the age after which the copy is no longer used. It bounds how long
 	// a change in NetBird can go unnoticed.
@@ -50,32 +58,26 @@ type Directory struct {
 
 // snapshot is never modified once stored.
 type snapshot struct {
-	peers map[string]*peer
+	index index
 	// asOf is when the fetch started. Later changes may be missing.
 	asOf time.Time
 }
 
-// NewDirectory returns a Directory for the NetBird management API at rootEP and
-// starts loading it. logf receives failures to load and may be called at any
-// time from another goroutine.
-func NewDirectory(rootEP, token string, ttl time.Duration, logf func(format string, args ...any)) (*Directory, error) {
-	c, err := newClient(rootEP, token)
-	if err != nil {
-		return nil, err
-	}
-	d := newDirectory(c.fetch, ttl, logf)
-	d.refresh()
-	return d, nil
-}
-
-func newDirectory(fetch func(context.Context) (map[string]*peer, error), ttl time.Duration, logf func(string, ...any)) *Directory {
+// NewDirectory returns a Directory that uses peer data for at most ttl. Failures
+// to load it are logged.
+func NewDirectory(source Source, ttl time.Duration, logger Logger) *Directory {
 	return &Directory{
-		fetch:      fetch,
-		logf:       logf,
+		source:     source,
+		logger:     logger,
 		ttl:        ttl,
 		refreshAge: ttl / 2,
 		minGap:     ttl / 3,
 	}
+}
+
+// Preload starts loading the peers, so that the first lookup finds them.
+func (d *Directory) Preload() {
+	d.refresh()
 }
 
 // Lookup answers q from memory. It does not wait and, for an IP in canonical
@@ -89,7 +91,7 @@ func (d *Directory) Lookup(q Query) (Membership, error) {
 	if age >= d.refreshAge {
 		d.refresh()
 	}
-	membership, err := s.membership(q)
+	membership, err := s.index.membership(q)
 	if err == nil && membership == Unknown && age < d.minGap {
 		// No peer has this IP, and the data is too recent to ask again.
 		return NotMember, nil
@@ -114,7 +116,7 @@ func (d *Directory) Wait(q Query) (Membership, error) {
 		}
 		return Unknown, errNoData
 	}
-	membership, err := s.membership(q)
+	membership, err := s.index.membership(q)
 	if err != nil || membership != Unknown {
 		return membership, err
 	}
@@ -140,38 +142,6 @@ func (d *Directory) usable() (*snapshot, time.Duration) {
 	return s, age
 }
 
-// membership returns Unknown without an error if no peer has the IP.
-func (s *snapshot) membership(q Query) (Membership, error) {
-	p, err := s.find(q.IP)
-	if err != nil || p == nil {
-		return Unknown, err
-	}
-	return p.membership(q.Group)
-}
-
-// find returns nil if no peer has the IP.
-func (s *snapshot) find(ip []byte) (*peer, error) {
-	if p, ok := s.peers[string(ip)]; ok {
-		return p, nil
-	}
-	// The same address can be written in other ways.
-	addr, err := netip.ParseAddr(string(ip))
-	if err != nil {
-		return nil, err
-	}
-	return s.peers[addr.Unmap().String()], nil
-}
-
-func (p *peer) membership(group []byte) (Membership, error) {
-	if p.err != nil {
-		return Unknown, p.err
-	}
-	if slices.Contains(p.groups, string(group)) {
-		return Member, nil
-	}
-	return NotMember, nil
-}
-
 // refresh starts a fetch unless one is running. The returned channel is closed
 // when it ends. It is nil if it is too early to fetch again.
 func (d *Directory) refresh() <-chan struct{} {
@@ -191,9 +161,9 @@ func (d *Directory) refresh() <-chan struct{} {
 }
 
 func (d *Directory) run(start time.Time, done chan struct{}) {
-	byIP, err := d.fetch(context.Background())
+	idx, err := d.load()
 	if err != nil {
-		d.logf("error refreshing peers: %v", err)
+		d.logger.Printf("error refreshing peers: %v", err)
 	}
 
 	d.mu.Lock()
@@ -203,10 +173,18 @@ func (d *Directory) run(start time.Time, done chan struct{}) {
 		d.retry = min(max(2*d.retry, firstRetry), maxRetry)
 		d.notBefore = time.Now().Add(d.retry)
 	} else {
-		d.current.Store(&snapshot{peers: byIP, asOf: start})
+		d.current.Store(&snapshot{index: idx, asOf: start})
 		d.retry = 0
 		d.notBefore = start.Add(d.minGap)
 	}
 	d.inflight = nil
 	close(done)
+}
+
+func (d *Directory) load() (index, error) {
+	peers, err := d.source.Peers(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	return newIndex(peers)
 }

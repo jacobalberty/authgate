@@ -118,7 +118,7 @@ func startSquid(t *testing.T, options string, concurrency int, apiDown bool) *sq
 	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := json.Marshal(Config{RootEndpoint: api.URL, Token: "t", Concurrency: concurrency})
+	config, err := json.Marshal(configFile{RootEndpoint: api.URL, Token: "t", Concurrency: concurrency})
 	if err != nil {
 		t.Fatal(err)
 	}

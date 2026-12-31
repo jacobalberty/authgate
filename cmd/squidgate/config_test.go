@@ -10,7 +10,7 @@ import (
 	"github.com/jacobalberty/authgate/internal/client/peers"
 )
 
-func TestLoadConfig(t *testing.T) {
+func TestLoadSettings(t *testing.T) {
 	tests := []struct{ name, content, err string }{
 		{"valid", `{"root_endpoint":"https://api.netbird.io","token":"t"}`, ""},
 		{"path and trailing slash", `{"root_endpoint":"https://example.com/nb/","token":"t"}`, ""},
@@ -30,7 +30,7 @@ func TestLoadConfig(t *testing.T) {
 		{"unparsable URL", `{"root_endpoint":"https://sekret host","token":"t"}`, "not a valid URL"},
 		{"token with non-ASCII character", `{"root_endpoint":"https://api.netbird.io","token":"sekret\u00a0"}`, "invalid characters"},
 		{"token with newline", `{"root_endpoint":"https://api.netbird.io","token":"sekret\n"}`, "whitespace"},
-		{"ttl", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"1m"}`, ""},
+		{"shortest ttl", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"10s"}`, ""},
 		{"ttl too short", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"1s"}`, "ttl must be"},
 		{"ttl without unit", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"30"}`, "ttl must be"},
 		{"concurrency", `{"root_endpoint":"https://api.netbird.io","token":"t","concurrency":100}`, ""},
@@ -45,7 +45,7 @@ func TestLoadConfig(t *testing.T) {
 			if err := os.WriteFile(file, []byte(tt.content), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			_, err := loadConfig(file)
+			_, err := loadSettings(file)
 			switch {
 			case tt.err == "" && err != nil:
 				t.Errorf("unexpected error: %v", err)
@@ -58,25 +58,30 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
-func TestTTL(t *testing.T) {
-	for ttl, want := range map[string]time.Duration{
-		"":    peers.DefaultTTL,
-		"10s": 10 * time.Second,
-		"2m":  2 * time.Minute,
-	} {
-		c := Config{RootEndpoint: "https://api.netbird.io", Token: "t", TTL: ttl}
-		if err := c.validate(); err != nil {
-			t.Errorf("%q: %v", ttl, err)
-		}
-		if got := c.ttl(); got != want {
-			t.Errorf("%q: got %v, want %v", ttl, got, want)
-		}
+func TestParseSettings(t *testing.T) {
+	file := configFile{RootEndpoint: "https://example.com/netbird/", Token: "t"}
+	got, err := file.parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.endpoint.String() != file.RootEndpoint || got.token != "t" || got.concurrency != 0 || got.ttl != peers.DefaultTTL {
+		t.Errorf("unexpected defaults %+v", got)
+	}
+
+	file.Concurrency = 100
+	file.TTL = "2m"
+	got, err = file.parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.concurrency != 100 || got.ttl != 2*time.Minute {
+		t.Errorf("settings were not used: %+v", got)
 	}
 }
 
-func TestLoadConfigMissingFile(t *testing.T) {
+func TestLoadSettingsMissingFile(t *testing.T) {
 	for _, name := range []string{"", filepath.Join(t.TempDir(), "missing.json")} {
-		if _, err := loadConfig(name); err == nil {
+		if _, err := loadSettings(name); err == nil {
 			t.Errorf("expected an error for %q", name)
 		}
 	}

@@ -4,8 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,43 +12,42 @@ import (
 	"time"
 )
 
-type fakeAPI struct {
+// fakeSource has one peer per IP.
+type fakeSource struct {
 	latency time.Duration
 
-	mu    sync.Mutex
-	peers map[string]*peer
-	err   error
-	calls int
+	mu     sync.Mutex
+	groups map[string][]string
+	err    error
+	calls  int
 }
 
-func (f *fakeAPI) fetch(context.Context) (map[string]*peer, error) {
+func (f *fakeSource) Peers(context.Context) ([]Peer, error) {
 	f.mu.Lock()
 	f.calls++
-	peers, err := f.peers, f.err
+	var peers []Peer
+	for ip, names := range f.groups {
+		peers = append(peers, Peer{IP: ip, Groups: groups(names...)})
+	}
+	err := f.err
 	f.mu.Unlock()
 	time.Sleep(f.latency)
 	return peers, err
 }
 
-func (f *fakeAPI) set(ip string, groups ...string) {
+func (f *fakeSource) set(ip string, groups ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	next := map[string]*peer{ip: {groups: groups}}
-	for k, v := range f.peers {
-		if k != ip {
-			next[k] = v
-		}
-	}
-	f.peers = next
+	f.groups[ip] = groups
 }
 
-func (f *fakeAPI) fail(err error) {
+func (f *fakeSource) fail(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.err = err
 }
 
-func (f *fakeAPI) count() int {
+func (f *fakeSource) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls
@@ -75,15 +73,34 @@ func expect(t *testing.T, d *Directory, group, ip string, want Membership) {
 	}
 }
 
-func setup(t *testing.T) (*fakeAPI, *Directory) {
-	api := &fakeAPI{latency: 100 * time.Millisecond}
+// recordingLogger keeps what is logged.
+type recordingLogger struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *recordingLogger) Printf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *recordingLogger) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.lines)
+}
+
+func setup() (*fakeSource, *Directory, *recordingLogger) {
+	api := &fakeSource{latency: 100 * time.Millisecond, groups: map[string][]string{}}
 	api.set("100.64.0.10", "All", "admin")
-	return api, newDirectory(api.fetch, DefaultTTL, t.Logf)
+	logger := &recordingLogger{}
+	return api, NewDirectory(api, DefaultTTL, logger), logger
 }
 
 func TestLookup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
+		api, d, _ := setup()
 		api.set("fd00::1", "All", "v6")
 
 		expect(t, d, "admin", "100.64.0.10", Member) // waits for the first fetch
@@ -103,7 +120,7 @@ func TestLookup(t *testing.T) {
 
 func TestRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
+		api, d, _ := setup()
 		expect(t, d, "admin", "100.64.0.10", Member)
 		api.set("100.64.0.10", "All")
 
@@ -119,7 +136,7 @@ func TestRefresh(t *testing.T) {
 
 func TestIdleMakesNoCallsAndDoesNotServeOldData(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
+		api, d, _ := setup()
 		expect(t, d, "admin", "100.64.0.10", Member)
 		api.set("100.64.0.10", "All")
 
@@ -131,28 +148,22 @@ func TestIdleMakesNoCallsAndDoesNotServeOldData(t *testing.T) {
 	})
 }
 
-func TestLoadsAtStartup(t *testing.T) {
-	called := make(chan struct{}, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		called <- struct{}{}
-		w.Write([]byte(onePeer))
-	}))
-	defer srv.Close()
-	if _, err := NewDirectory(srv.URL, "t", DefaultTTL, t.Logf); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-called:
-	case <-time.After(5 * time.Second):
-		t.Error("peers were not loaded without a lookup")
-	}
+func TestPreload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, d, _ := setup()
+		d.Preload()
+		time.Sleep(time.Second)
+		if got, err := d.Lookup(query("admin", "100.64.0.10")); got != Member || err != nil {
+			t.Errorf("got %v, %v", got, err)
+		}
+	})
 }
 
 // TestAgeCountsFromStartOfFetch: a change made while a fetch runs may be missing
 // from its result.
 func TestAgeCountsFromStartOfFetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
+		api, d, _ := setup()
 		api.latency = 5 * time.Second
 		expect(t, d, "admin", "100.64.0.10", Member)
 
@@ -167,7 +178,7 @@ func TestAgeCountsFromStartOfFetch(t *testing.T) {
 // before the data was refreshed.
 func TestWaitKeepsMinimumGap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
+		api, d, _ := setup()
 		for range 5 {
 			if got, err := d.Wait(query("admin", "100.64.0.2")); got != NotMember || err != nil {
 				t.Errorf("got %v, %v", got, err)
@@ -181,7 +192,7 @@ func TestWaitKeepsMinimumGap(t *testing.T) {
 
 func TestNewPeerIsFound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
+		api, d, _ := setup()
 		expect(t, d, "admin", "100.64.0.10", Member)
 		api.set("100.64.0.2", "All", "admin")
 
@@ -192,7 +203,7 @@ func TestNewPeerIsFound(t *testing.T) {
 
 func TestOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
+		api, d, _ := setup()
 		expect(t, d, "admin", "100.64.0.10", Member)
 		outage := errors.New("outage")
 		api.fail(outage)
@@ -218,14 +229,7 @@ func TestOutage(t *testing.T) {
 
 func TestBackoffResetsAndFailuresAreLogged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
-		var mu sync.Mutex
-		var logged []string
-		d.logf = func(format string, args ...any) {
-			mu.Lock()
-			defer mu.Unlock()
-			logged = append(logged, fmt.Sprintf(format, args...))
-		}
+		api, d, logger := setup()
 		outage := errors.New("outage")
 
 		api.fail(outage)
@@ -233,11 +237,9 @@ func TestBackoffResetsAndFailuresAreLogged(t *testing.T) {
 			ask(d, "admin", "100.64.0.10")
 			time.Sleep(maxRetry)
 		}
-		mu.Lock()
-		if len(logged) != 6 || !strings.Contains(logged[0], "outage") {
+		if logged := logger.all(); len(logged) != 6 || !strings.Contains(logged[0], "outage") {
 			t.Errorf("unexpected log %q", logged)
 		}
-		mu.Unlock()
 
 		api.fail(nil)
 		expect(t, d, "admin", "100.64.0.10", Member)
@@ -265,9 +267,8 @@ func TestCallRate(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				api, d := setup(t)
+				api, d, _ := setup()
 				api.fail(tt.err)
-				d.logf = func(string, ...any) {}
 				for start := time.Now(); time.Since(start) < 10*time.Minute; time.Sleep(100 * time.Millisecond) {
 					ask(d, "admin", "100.64.0.10")
 					ask(d, "admin", "192.0.2.1")
@@ -282,7 +283,7 @@ func TestCallRate(t *testing.T) {
 
 func TestConcurrentWaitsShareOneFetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		api, d := setup(t)
+		api, d, _ := setup()
 		for range 50 {
 			go expect(t, d, "admin", "100.64.0.10", Member)
 		}
