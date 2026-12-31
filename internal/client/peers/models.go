@@ -6,6 +6,7 @@ type Peer struct {
 	ID            string    `json:"id"`
 	Name          string    `json:"name"`
 	IP            string    `json:"ip"`
+	IPv6          string    `json:"ipv6"`
 	ConnectionIP  string    `json:"connection_ip"`
 	Connected     bool      `json:"connected"`
 	LastSeen      time.Time `json:"last_seen"`
