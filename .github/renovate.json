@@ -5,6 +5,13 @@
   "enabledManagers": ["gomod"],
   "packageRules": [
     {
+      "description": "By default Renovate leaves the go directive alone. CI and releases build with exactly this version, so keep it on the latest patch.",
+      "matchManagers": ["gomod"],
+      "matchDepNames": ["go"],
+      "matchDepTypes": ["golang"],
+      "rangeStrategy": "bump"
+    },
+    {
       "description": "Leave require/tool dependencies to Dependabot",
       "matchManagers": ["gomod"],
       "matchDepTypes": ["require", "indirect", "tool"],
