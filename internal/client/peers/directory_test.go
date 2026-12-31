@@ -3,6 +3,10 @@ package peers
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -123,6 +127,54 @@ func TestIdleMakesNoCallsAndDoesNotServeOldData(t *testing.T) {
 	})
 }
 
+func TestLoadsAtStartup(t *testing.T) {
+	called := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called <- struct{}{}
+		w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+	if _, err := NewDirectory(srv.URL, "t", DefaultTTL, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Error("peers were not loaded without a lookup")
+	}
+}
+
+// TestAgeCountsFromStartOfFetch: a change made while a fetch runs may be missing
+// from its result.
+func TestAgeCountsFromStartOfFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		api.latency = 5 * time.Second
+		expect(t, d, "admin", "100.64.0.10", true)
+
+		time.Sleep(d.ttl - 2*time.Second) // ttl + 3s after the fetch started
+		if _, done, _ := d.Lookup([]byte("admin"), []byte("100.64.0.10")); done {
+			t.Error("expired data was used")
+		}
+	})
+}
+
+// TestWaitKeepsMinimumGap covers requests that all found an unknown IP just
+// before the data was refreshed.
+func TestWaitKeepsMinimumGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		for range 5 {
+			if ok, err := d.Wait([]byte("admin"), []byte("100.64.0.2")); ok || err != nil {
+				t.Errorf("got %v, %v", ok, err)
+			}
+		}
+		if n := api.count(); n != 1 {
+			t.Errorf("got %d API calls, want 1", n)
+		}
+	})
+}
+
 func TestNewPeerIsFound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api, d := setup(t)
@@ -156,6 +208,44 @@ func TestOutage(t *testing.T) {
 
 		api.fail(nil)
 		time.Sleep(maxRetry)
+		expect(t, d, "admin", "100.64.0.10", true)
+	})
+}
+
+func TestBackoffResetsAndFailuresAreLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		var mu sync.Mutex
+		var logged []string
+		d.logf = func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			logged = append(logged, fmt.Sprintf(format, args...))
+		}
+		outage := errors.New("outage")
+
+		api.fail(outage)
+		for range 6 { // enough to reach the longest delay
+			ask(d, "admin", "100.64.0.10")
+			time.Sleep(maxRetry)
+		}
+		mu.Lock()
+		if len(logged) != 6 || !strings.Contains(logged[0], "outage") {
+			t.Errorf("unexpected log %q", logged)
+		}
+		mu.Unlock()
+
+		api.fail(nil)
+		expect(t, d, "admin", "100.64.0.10", true)
+		api.fail(outage)
+		time.Sleep(d.ttl + time.Second)
+		if _, err := ask(d, "admin", "100.64.0.10"); err == nil {
+			t.Error("expected an error")
+		}
+
+		// After a success, the first retry comes quickly again.
+		api.fail(nil)
+		time.Sleep(firstRetry)
 		expect(t, d, "admin", "100.64.0.10", true)
 	})
 }

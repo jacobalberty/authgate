@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -76,8 +77,11 @@ func TestFetchReportsFailures(t *testing.T) {
 		"unauthorized": status(http.StatusUnauthorized),
 		"rate limited": status(http.StatusTooManyRequests),
 		"server error": status(http.StatusInternalServerError),
-		"redirect": func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+		// The body is valid, so only the status shows that this is no answer.
+		"redirect": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "/elsewhere")
+			w.WriteHeader(http.StatusFound)
+			w.Write([]byte("[]"))
 		},
 		"invalid JSON": body("<html>"),
 		"truncated":    body(`[{"ip":"100.64.0.1","groups":[{"name":"open"}`),
@@ -90,10 +94,40 @@ func TestFetchReportsFailures(t *testing.T) {
 	}
 }
 
+// TestRedirectIsNotFollowed makes sure the token stays with the configured
+// endpoint.
+func TestRedirectIsNotFollowed(t *testing.T) {
+	c := testClient(t, "", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/elsewhere" {
+			t.Error("redirect was followed")
+			w.Write([]byte("[]"))
+			return
+		}
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	})
+	if _, err := c.fetch(t.Context()); err == nil {
+		t.Error("expected an error")
+	}
+}
+
+func TestFetchLimitsResponseSize(t *testing.T) {
+	c := testClient(t, "", body("["+strings.Repeat(" ", 1000)+"]"))
+	if _, err := c.fetch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	c.maxBytes = 1000
+	if _, err := c.fetch(t.Context()); err == nil {
+		t.Error("expected an error for a response over the limit")
+	}
+}
+
 func TestFetchTimeout(t *testing.T) {
 	release := make(chan struct{})
 	c := testClient(t, "", func(http.ResponseWriter, *http.Request) { <-release })
 	defer close(release)
+	if c.http.Timeout != requestTimeout {
+		t.Errorf("got timeout %v, want %v", c.http.Timeout, requestTimeout)
+	}
 	c.http.Timeout = 50 * time.Millisecond
 
 	start := time.Now()
