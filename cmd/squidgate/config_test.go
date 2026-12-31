@@ -23,6 +23,9 @@ func TestLoadConfig(t *testing.T) {
 		{"no host", `{"root_endpoint":"https://","token":"t"}`, "https:// URL"},
 		{"query", `{"root_endpoint":"https://api.netbird.io?a=b","token":"t"}`, "query"},
 		{"token with newline", `{"root_endpoint":"https://api.netbird.io","token":"sekret\n"}`, "whitespace"},
+		{"interval", `{"root_endpoint":"https://api.netbird.io","token":"t","refresh_interval":"1m"}`, ""},
+		{"interval too short", `{"root_endpoint":"https://api.netbird.io","token":"t","refresh_interval":"1s"}`, "refresh_interval"},
+		{"interval without unit", `{"root_endpoint":"https://api.netbird.io","token":"t","refresh_interval":"15"}`, "refresh_interval"},
 		{"invalid JSON", `{`, "error decoding"},
 		{"trailing data", `{"root_endpoint":"https://api.netbird.io","token":"t"} x`, "error decoding"},
 	}

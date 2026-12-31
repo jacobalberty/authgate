@@ -66,7 +66,7 @@ mkdir -p squidgate
 (cd ../.. && CGO_ENABLED=0 GOOS=linux go build -o examples/intercept/squidgate/squidgate ./cmd/squidgate)
 ```
 
-Create `squidgate/squidgate.json` as described in the [squidgate documentation](../squidgate.md#configuration). Helpers run as the container's `proxy` user (uid 13), so let only that user read it:
+Create `squidgate/squidgate.json` as described in the [squidgate documentation](../squidgate.md#configuration), including `"concurrency": true`. Helpers run as the container's `proxy` user (uid 13), so let only that user read it:
 
 ```bash
 sudo chown 13:13 squidgate/squidgate.json

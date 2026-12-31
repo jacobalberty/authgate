@@ -8,6 +8,9 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
+
+	"github.com/jacobalberty/authgate/internal/client/peers"
 )
 
 // Config is the content of the JSON configuration file.
@@ -17,6 +20,21 @@ type Config struct {
 	// AllowInsecureHTTP permits sending the token over plain HTTP to a host
 	// other than this one.
 	AllowInsecureHTTP bool `json:"allow_insecure_http,omitempty"`
+	// Concurrency must be true exactly if external_acl_type sets concurrency=.
+	Concurrency bool `json:"concurrency,omitempty"`
+	// RefreshInterval is a duration such as "15s".
+	RefreshInterval string `json:"refresh_interval,omitempty"`
+}
+
+const minRefreshInterval = 5 * time.Second
+
+// refreshInterval must only be used on a validated config.
+func (c *Config) refreshInterval() time.Duration {
+	if c.RefreshInterval == "" {
+		return peers.DefaultRefreshInterval
+	}
+	d, _ := time.ParseDuration(c.RefreshInterval)
+	return d
 }
 
 // loadConfig reads and validates the configuration file.
@@ -61,6 +79,11 @@ func (c *Config) validate() error {
 	}
 	if u.Scheme == "http" && !c.AllowInsecureHTTP && !isLoopback(u.Hostname()) {
 		return errors.New("root_endpoint uses plain http, which exposes the token; use https or set allow_insecure_http to true")
+	}
+	if c.RefreshInterval != "" {
+		if d, err := time.ParseDuration(c.RefreshInterval); err != nil || d < minRefreshInterval {
+			return fmt.Errorf("refresh_interval must be a duration of at least %v, such as \"15s\"", minRefreshInterval)
+		}
 	}
 	return nil
 }

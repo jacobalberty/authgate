@@ -1,0 +1,200 @@
+package peers
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+type fakeAPI struct {
+	latency time.Duration
+
+	mu    sync.Mutex
+	peers map[string]*peer
+	err   error
+	calls int
+}
+
+func (f *fakeAPI) fetch(context.Context) (map[string]*peer, error) {
+	f.mu.Lock()
+	f.calls++
+	peers, err := f.peers, f.err
+	f.mu.Unlock()
+	time.Sleep(f.latency)
+	return peers, err
+}
+
+func (f *fakeAPI) set(ip string, groups ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next := map[string]*peer{ip: {groups: groups}}
+	for k, v := range f.peers {
+		if k != ip {
+			next[k] = v
+		}
+	}
+	f.peers = next
+}
+
+func (f *fakeAPI) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
+func (f *fakeAPI) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// ask does what the helper does: look up, and wait if there is no answer yet.
+func ask(d *Directory, group, ip string) (bool, error) {
+	member, done, err := d.Lookup([]byte(group), []byte(ip))
+	if !done {
+		return d.Wait([]byte(group), []byte(ip))
+	}
+	return member, err
+}
+
+func expect(t *testing.T, d *Directory, group, ip string, want bool) {
+	t.Helper()
+	if got, err := ask(d, group, ip); err != nil || got != want {
+		t.Errorf("%s %s: got %v, %v, want %v", group, ip, got, err, want)
+	}
+}
+
+func setup(t *testing.T) (*fakeAPI, *Directory) {
+	api := &fakeAPI{latency: 100 * time.Millisecond}
+	api.set("100.64.0.10", "All", "admin")
+	return api, newDirectory(api.fetch, DefaultRefreshInterval, t.Logf)
+}
+
+func TestLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		api.set("fd00::1", "All", "v6")
+
+		expect(t, d, "admin", "100.64.0.10", true) // waits for the first fetch
+		expect(t, d, "other", "100.64.0.10", false)
+		expect(t, d, "Admin", "100.64.0.10", false)
+		expect(t, d, "admin", "100.64.0.1", false) // prefix of a known IP
+		expect(t, d, "admin", "::ffff:100.64.0.10", true)
+		expect(t, d, "v6", "FD00:0:0::1", true)
+		if _, err := ask(d, "admin", "-"); err == nil {
+			t.Error("expected an error for an invalid IP")
+		}
+		if api.count() != 1 {
+			t.Errorf("got %d API calls, want 1", api.count())
+		}
+	})
+}
+
+func TestRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		expect(t, d, "admin", "100.64.0.10", true)
+		api.set("100.64.0.10", "All")
+
+		time.Sleep(d.interval)
+		// Answered from memory while the refresh runs in the background.
+		if member, done, err := d.Lookup([]byte("admin"), []byte("100.64.0.10")); !member || !done || err != nil {
+			t.Errorf("got %v, %v, %v", member, done, err)
+		}
+		time.Sleep(time.Second)
+		expect(t, d, "admin", "100.64.0.10", false)
+	})
+}
+
+func TestIdleMakesNoCallsAndDoesNotServeOldData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		expect(t, d, "admin", "100.64.0.10", true)
+		api.set("100.64.0.10", "All")
+
+		time.Sleep(time.Hour)
+		if api.count() != 1 {
+			t.Errorf("got %d API calls, want 1", api.count())
+		}
+		expect(t, d, "admin", "100.64.0.10", false)
+	})
+}
+
+func TestNewPeerIsFound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		expect(t, d, "admin", "100.64.0.10", true)
+		api.set("100.64.0.2", "All", "admin")
+
+		time.Sleep(d.minGap)
+		expect(t, d, "admin", "100.64.0.2", true)
+	})
+}
+
+func TestOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		expect(t, d, "admin", "100.64.0.10", true)
+		outage := errors.New("outage")
+		api.fail(outage)
+
+		// Known peers keep working for a while, unknown ones are not reported
+		// as "not a member".
+		time.Sleep(d.interval)
+		expect(t, d, "admin", "100.64.0.10", true)
+		if _, err := ask(d, "admin", "100.64.0.2"); !errors.Is(err, outage) {
+			t.Errorf("unknown peer: got error %v", err)
+		}
+
+		time.Sleep(d.maxAge)
+		if _, err := ask(d, "admin", "100.64.0.10"); !errors.Is(err, errNoData) || !errors.Is(err, outage) {
+			t.Errorf("old data: got error %v", err)
+		}
+
+		api.fail(nil)
+		time.Sleep(maxRetry)
+		expect(t, d, "admin", "100.64.0.10", true)
+	})
+}
+
+// TestCallRate asks for a known and an unknown IP ten times per second.
+func TestCallRate(t *testing.T) {
+	for name, tt := range map[string]struct {
+		err error
+		max int
+	}{
+		"working": {nil, 60},                        // NetBird's default limit of 6 per minute
+		"failing": {errors.New("rate limited"), 25}, // backs off to one per 30s
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				api, d := setup(t)
+				api.fail(tt.err)
+				d.logf = func(string, ...any) {}
+				for start := time.Now(); time.Since(start) < 10*time.Minute; time.Sleep(100 * time.Millisecond) {
+					ask(d, "admin", "100.64.0.10")
+					ask(d, "admin", "192.0.2.1")
+				}
+				if api.count() > tt.max {
+					t.Errorf("got %d API calls in 10 minutes, want at most %d", api.count(), tt.max)
+				}
+			})
+		})
+	}
+}
+
+func TestConcurrentWaitsShareOneFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api, d := setup(t)
+		for range 50 {
+			go expect(t, d, "admin", "100.64.0.10", true)
+		}
+		time.Sleep(time.Second)
+		if api.count() != 1 {
+			t.Errorf("got %d API calls, want 1", api.count())
+		}
+	})
+}
