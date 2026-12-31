@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -77,6 +78,8 @@ func TestServeReplies(t *testing.T) {
 		{"escaped UTF-8", false, "B%C3%BCro 100.64.0.1\n", "OK\n"},
 		{"lower case escape", false, "B%c3%bcro 100.64.0.1\n", "OK\n"},
 		{"invalid escape", false, "a%zz 100.64.0.1\n", "BH\n"},
+		{"invalid first escape digit", false, "a%z2 100.64.0.1\n", "BH\n"},
+		{"invalid second escape digit", false, "a%2z 100.64.0.1\n", "BH\n"},
 		{"truncated escape", false, "a%2 100.64.0.1\n", "BH\n"},
 		{"lookup error", false, "admin 100.64.0.2\n", "BH\n"},
 		{"too few fields", false, "admin\n", "BH\n"},
@@ -118,8 +121,6 @@ func TestServeReplies(t *testing.T) {
 	}
 }
 
-// TestSlowLookupDoesNotBlockChannels also checks that the request is not
-// overwritten by later input while it waits.
 func TestSlowLookupDoesNotBlockChannels(t *testing.T) {
 	dir := newFake()
 	var out, errOut syncBuffer
@@ -147,6 +148,68 @@ func TestSlowLookupDoesNotBlockChannels(t *testing.T) {
 	if want := fast + "10 BH\n"; out.String() != want {
 		t.Errorf("got %q, want %q", out.String(), want)
 	}
+}
+
+// recordingDirectory never knows an answer at once, and records the requests it
+// sees when release is closed.
+type recordingDirectory struct {
+	release chan struct{}
+	mu      sync.Mutex
+	seen    []string
+}
+
+func (r *recordingDirectory) Lookup(_, _ []byte) (member, done bool, err error) {
+	return false, false, nil
+}
+
+func (r *recordingDirectory) Wait(group, ip []byte) (bool, error) {
+	<-r.release
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.seen = append(r.seen, string(group)+" "+string(ip))
+	return true, nil
+}
+
+// TestWaitingRequestsAreNotOverwritten sends more input than the read buffer
+// holds while the first requests are still waiting.
+func TestWaitingRequestsAreNotOverwritten(t *testing.T) {
+	const requests = 1000
+	var in strings.Builder
+	var want, wantOut []string
+	for i := range requests {
+		fmt.Fprintf(&in, "%d group%d 100.64.0.%d\n", i, i, i%250)
+		want = append(want, fmt.Sprintf("group%d 100.64.0.%d", i, i%250))
+		wantOut = append(wantOut, fmt.Sprintf("%d OK\n", i))
+	}
+	dir := &recordingDirectory{release: make(chan struct{})}
+	var out, errOut syncBuffer
+	h := newHelper(requests, &out, &errOut)
+	h.dir = dir
+	// Closed once all input has been read.
+	source := io.MultiReader(strings.NewReader(in.String()), closeOnRead(dir.release))
+	if err := h.serve(source); err != nil {
+		t.Fatal(err)
+	}
+
+	got := strings.SplitAfter(strings.TrimSuffix(out.String(), "\n"), "\n")
+	got[len(got)-1] += "\n"
+	for _, s := range [][]string{want, wantOut, got, dir.seen} {
+		slices.Sort(s)
+	}
+	if !slices.Equal(dir.seen, want) {
+		t.Error("requests were changed while waiting")
+	}
+	if !slices.Equal(got, wantOut) {
+		t.Error("channel IDs were changed while waiting")
+	}
+}
+
+// closeOnRead is an empty reader that closes the channel when it is reached.
+type closeOnRead chan struct{}
+
+func (c closeOnRead) Read([]byte) (int, error) {
+	close(c)
+	return 0, io.EOF
 }
 
 // TestMoreChannelsThanConfigured checks that all requests are still answered.

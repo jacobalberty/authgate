@@ -55,6 +55,7 @@ type peer struct {
 type client struct {
 	endpoint      string
 	authorization string
+	maxBytes      int64
 	http          *http.Client
 }
 
@@ -66,6 +67,7 @@ func newClient(rootEP, token string) (*client, error) {
 	return &client{
 		endpoint:      root.JoinPath(peersEndpoint).String(),
 		authorization: "Bearer " + token,
+		maxBytes:      maxResponseBytes,
 		http: &http.Client{
 			Timeout: requestTimeout,
 			// The API does not redirect. Following one could send the token
@@ -104,7 +106,7 @@ func (c *client) fetch(ctx context.Context) (map[string]*peer, error) {
 		return nil, fmt.Errorf("failed to get peers: %s", resp.Status)
 	}
 	var list []apiPeer
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&list); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, c.maxBytes)).Decode(&list); err != nil {
 		return nil, fmt.Errorf("failed to decode peers: %w", err)
 	}
 	return index(list), nil

@@ -5,6 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jacobalberty/authgate/internal/client/peers"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -22,6 +25,10 @@ func TestLoadConfig(t *testing.T) {
 		{"other scheme", `{"root_endpoint":"ftp://api.netbird.io","token":"t"}`, "https:// URL"},
 		{"no host", `{"root_endpoint":"https://","token":"t"}`, "https:// URL"},
 		{"query", `{"root_endpoint":"https://api.netbird.io?a=b","token":"t"}`, "query"},
+		{"credentials", `{"root_endpoint":"https://user:sekret@api.netbird.io","token":"t"}`, "credentials"},
+		{"fragment", `{"root_endpoint":"https://api.netbird.io#a","token":"t"}`, "fragment"},
+		{"unparsable URL", `{"root_endpoint":"https://sekret host","token":"t"}`, "not a valid URL"},
+		{"token with non-ASCII character", `{"root_endpoint":"https://api.netbird.io","token":"sekret\u00a0"}`, "invalid characters"},
 		{"token with newline", `{"root_endpoint":"https://api.netbird.io","token":"sekret\n"}`, "whitespace"},
 		{"ttl", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"1m"}`, ""},
 		{"ttl too short", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"1s"}`, "ttl must be"},
@@ -48,6 +55,22 @@ func TestLoadConfig(t *testing.T) {
 				t.Errorf("error contains the token: %v", err)
 			}
 		})
+	}
+}
+
+func TestTTL(t *testing.T) {
+	for ttl, want := range map[string]time.Duration{
+		"":    peers.DefaultTTL,
+		"10s": 10 * time.Second,
+		"2m":  2 * time.Minute,
+	} {
+		c := Config{RootEndpoint: "https://api.netbird.io", Token: "t", TTL: ttl}
+		if err := c.validate(); err != nil {
+			t.Errorf("%q: %v", ttl, err)
+		}
+		if got := c.ttl(); got != want {
+			t.Errorf("%q: got %v, want %v", ttl, got, want)
+		}
 	}
 }
 
