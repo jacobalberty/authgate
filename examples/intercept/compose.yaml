@@ -19,7 +19,7 @@ services:
 
   # 2) Squid + squidgate binary
   squid:
-    image: ghcr.io/jacobalberty/squid-docker:v6.12
+    image: ghcr.io/jacobalberty/squid-docker:v7.8-1
     network_mode: "service:netns"
     restart: unless-stopped
     volumes:

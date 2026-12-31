@@ -103,7 +103,7 @@ rm key.pem    # keep cert.pem if you want to install it on clients
 Anyone with `ca.pem` can impersonate any website to clients that trust it. Keep it private.
 
 ```bash
-docker run --rm -v "$PWD/squid:/q" --entrypoint sh ghcr.io/jacobalberty/squid-docker:v6.12 -c \
+docker run --rm -v "$PWD/squid:/q" --entrypoint sh ghcr.io/jacobalberty/squid-docker:v7.8-1 -c \
   '/usr/lib/squid/security_file_certgen -c -s /q/spool/ssl_db -M 8MB && chown -R proxy:proxy /q/spool /q/log'
 ```
 
