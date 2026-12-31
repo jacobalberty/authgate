@@ -23,6 +23,12 @@ func TestLoadConfig(t *testing.T) {
 		{"no host", `{"root_endpoint":"https://","token":"t"}`, "https:// URL"},
 		{"query", `{"root_endpoint":"https://api.netbird.io?a=b","token":"t"}`, "query"},
 		{"token with newline", `{"root_endpoint":"https://api.netbird.io","token":"sekret\n"}`, "whitespace"},
+		{"ttl", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"1m"}`, ""},
+		{"ttl too short", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"1s"}`, "ttl must be"},
+		{"ttl without unit", `{"root_endpoint":"https://api.netbird.io","token":"t","ttl":"30"}`, "ttl must be"},
+		{"concurrency", `{"root_endpoint":"https://api.netbird.io","token":"t","concurrency":100}`, ""},
+		{"negative concurrency", `{"root_endpoint":"https://api.netbird.io","token":"t","concurrency":-1}`, "negative"},
+		{"concurrency not a number", `{"root_endpoint":"https://api.netbird.io","token":"t","concurrency":true}`, "error decoding"},
 		{"invalid JSON", `{`, "error decoding"},
 		{"trailing data", `{"root_endpoint":"https://api.netbird.io","token":"t"} x`, "error decoding"},
 	}

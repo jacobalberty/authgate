@@ -8,6 +8,9 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
+
+	"github.com/jacobalberty/authgate/internal/client/peers"
 )
 
 // Config is the content of the JSON configuration file.
@@ -17,6 +20,22 @@ type Config struct {
 	// AllowInsecureHTTP permits sending the token over plain HTTP to a host
 	// other than this one.
 	AllowInsecureHTTP bool `json:"allow_insecure_http,omitempty"`
+	// Concurrency is the value of concurrency= in external_acl_type, or 0 if
+	// that is not set.
+	Concurrency int `json:"concurrency,omitempty"`
+	// TTL is how long peer data may be used, as a duration such as "30s".
+	TTL string `json:"ttl,omitempty"`
+}
+
+const minTTL = 10 * time.Second
+
+// ttl must only be used on a validated config.
+func (c *Config) ttl() time.Duration {
+	if c.TTL == "" {
+		return peers.DefaultTTL
+	}
+	d, _ := time.ParseDuration(c.TTL)
+	return d
 }
 
 // loadConfig reads and validates the configuration file.
@@ -61,6 +80,14 @@ func (c *Config) validate() error {
 	}
 	if u.Scheme == "http" && !c.AllowInsecureHTTP && !isLoopback(u.Hostname()) {
 		return errors.New("root_endpoint uses plain http, which exposes the token; use https or set allow_insecure_http to true")
+	}
+	if c.Concurrency < 0 {
+		return errors.New("concurrency must not be negative")
+	}
+	if c.TTL != "" {
+		if d, err := time.ParseDuration(c.TTL); err != nil || d < minTTL {
+			return fmt.Errorf("ttl must be a duration of at least %v, such as \"30s\"", minTTL)
+		}
 	}
 	return nil
 }

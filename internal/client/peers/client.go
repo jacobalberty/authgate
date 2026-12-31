@@ -1,3 +1,4 @@
+// Package peers answers which groups a NetBird peer is in.
 package peers
 
 import (
@@ -17,9 +18,9 @@ const (
 	peersEndpoint = "/api/peers"
 
 	// requestTimeout bounds a whole API call, including reading the body.
-	requestTimeout = 5 * time.Second
+	requestTimeout = 10 * time.Second
 	// maxResponseBytes bounds how much of a response is read.
-	maxResponseBytes = 32 << 20
+	maxResponseBytes = 64 << 20
 )
 
 var (
@@ -33,26 +34,39 @@ var (
 	ErrAmbiguousPeer = errors.New("more than one peer has this IP")
 )
 
-type Client interface {
-	// GetPeersByIP returns the peers matching NetBird's ip filter. That filter
-	// is a substring match: 100.64.0.1 also returns 100.64.0.10.
-	GetPeersByIP(ctx context.Context, ip string) ([]Peer, error)
-	// IsPeerInGroup reports whether the peer with exactly this IP is in group.
-	// An error means membership could not be determined and must not be treated
-	// as "not a member".
-	IsPeerInGroup(ctx context.Context, group string, ip netip.Addr) (bool, error)
+// apiPeer is the part of a peer in the NetBird API that is needed here.
+type apiPeer struct {
+	IP     string `json:"ip"`
+	IPv6   string `json:"ipv6"`
+	Groups []struct {
+		Name string `json:"name"`
+	} `json:"groups"`
+	ApprovalRequired bool `json:"approval_required"`
+	LoginExpired     bool `json:"login_expired"`
 }
 
-// New returns a client for the NetBird management API at rootEP.
-func New(rootEP, token string) (Client, error) {
+// peer is what a lookup needs to know. It is never modified once created.
+type peer struct {
+	groups []string
+	// err is set if membership of this peer must not be reported.
+	err error
+}
+
+type client struct {
+	endpoint      string
+	authorization string
+	http          *http.Client
+}
+
+func newClient(rootEP, token string) (*client, error) {
 	root, err := url.Parse(rootEP)
 	if err != nil {
 		return nil, err
 	}
 	return &client{
-		endpoint:      *root.JoinPath(peersEndpoint),
+		endpoint:      root.JoinPath(peersEndpoint).String(),
 		authorization: "Bearer " + token,
-		client: &http.Client{
+		http: &http.Client{
 			Timeout: requestTimeout,
 			// The API does not redirect. Following one could send the token
 			// somewhere other than the configured endpoint.
@@ -64,7 +78,7 @@ func New(rootEP, token string) (Client, error) {
 				DialContext:           (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
 				TLSHandshakeTimeout:   3 * time.Second,
 				ForceAttemptHTTP2:     true,
-				MaxIdleConnsPerHost:   2,
+				MaxIdleConnsPerHost:   1,
 				IdleConnTimeout:       90 * time.Second,
 				ExpectContinueTimeout: time.Second,
 			},
@@ -72,23 +86,15 @@ func New(rootEP, token string) (Client, error) {
 	}, nil
 }
 
-type client struct {
-	endpoint      url.URL
-	authorization string
-	client        *http.Client
-}
-
-func (c *client) GetPeersByIP(ctx context.Context, ip string) ([]Peer, error) {
-	u := c.endpoint
-	u.RawQuery = url.Values{"ip": {ip}}.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+// fetch returns all peers, keyed by the canonical text form of their IPs.
+func (c *client) fetch(ctx context.Context) (map[string]*peer, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", c.authorization)
 	req.Header.Set("Accept", "application/json")
-	resp, err := c.client.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -97,52 +103,40 @@ func (c *client) GetPeersByIP(ctx context.Context, ip string) ([]Peer, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("failed to get peers: %s", resp.Status)
 	}
-	var peers []Peer
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&peers); err != nil {
+	var list []apiPeer
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&list); err != nil {
 		return nil, fmt.Errorf("failed to decode peers: %w", err)
 	}
-	return peers, nil
+	return index(list), nil
 }
 
-func (c *client) IsPeerInGroup(ctx context.Context, group string, ip netip.Addr) (bool, error) {
-	ip = ip.Unmap()
-	peers, err := c.GetPeersByIP(ctx, ip.String())
-	if err != nil {
-		return false, err
-	}
-
-	var peer *Peer
-	for i := range peers {
-		if !peers[i].hasIP(ip) {
-			continue
+func index(list []apiPeer) map[string]*peer {
+	byIP := make(map[string]*peer, len(list))
+	for i := range list {
+		p := &peer{}
+		switch {
+		case list[i].ApprovalRequired || list[i].LoginExpired:
+			p.err = ErrPeerNotUsable
+		case len(list[i].Groups) == 0:
+			p.err = ErrNoGroups
+		default:
+			p.groups = make([]string, len(list[i].Groups))
+			for j := range list[i].Groups {
+				p.groups[j] = list[i].Groups[j].Name
+			}
 		}
-		if peer != nil {
-			return false, ErrAmbiguousPeer
-		}
-		peer = &peers[i]
-	}
-
-	switch {
-	case peer == nil:
-		return false, nil
-	case peer.ApprovalRequired || peer.LoginExpired:
-		return false, ErrPeerNotUsable
-	case len(peer.Groups) == 0:
-		return false, ErrNoGroups
-	}
-	for i := range peer.Groups {
-		if peer.Groups[i].Name == group {
-			return true, nil
+		for _, s := range [...]string{list[i].IP, list[i].IPv6} {
+			ip, err := netip.ParseAddr(s)
+			if err != nil {
+				continue // most peers have no IPv6 address
+			}
+			key := ip.Unmap().String()
+			if _, exists := byIP[key]; exists {
+				byIP[key] = &peer{err: ErrAmbiguousPeer}
+				continue
+			}
+			byIP[key] = p
 		}
 	}
-	return false, nil
-}
-
-func (p *Peer) hasIP(ip netip.Addr) bool {
-	for _, s := range [...]string{p.IP, p.IPv6} {
-		if a, err := netip.ParseAddr(s); err == nil && a.Unmap() == ip {
-			return true
-		}
-	}
-	return false
+	return byIP
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +9,7 @@ import (
 )
 
 func main() {
-	if err := start(context.Background(), os.Stdin, os.Stdout, os.Stderr, os.Args[1:]); err != nil {
+	if err := start(os.Stdin, os.Stdout, os.Stderr, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "squidgate:", err)
 		os.Exit(1)
 	}
@@ -19,7 +18,7 @@ func main() {
 // start runs the helper until in is closed. Signals keep their default
 // behaviour of ending the process: there is no state to clean up, and a
 // blocked read from in could not be cancelled anyway.
-func start(ctx context.Context, in io.Reader, out, errOut io.Writer, args []string) error {
+func start(in io.Reader, out, errOut io.Writer, args []string) error {
 	// Default filename for the configuration file
 	// This can be overridden by passing a filename as the first argument
 	filename := "squidgate.json"
@@ -34,10 +33,10 @@ func start(ctx context.Context, in io.Reader, out, errOut io.Writer, args []stri
 		return err
 	}
 
-	nb, err := peers.New(config.RootEndpoint, config.Token)
+	h := newHelper(config.Concurrency, out, errOut)
+	h.dir, err = peers.NewDirectory(config.RootEndpoint, config.Token, config.ttl(), h.logf)
 	if err != nil {
 		return err
 	}
-
-	return serve(ctx, in, out, errOut, nb)
+	return h.serve(in)
 }
