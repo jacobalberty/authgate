@@ -1,0 +1,3 @@
+# Domains internet-filter peers may visit. A leading dot includes subdomains.
+.debian.org
+.netbird.io
