@@ -10,7 +10,7 @@ Prebuilt binaries for Linux, FreeBSD and macOS (amd64/arm64) are attached to eac
 
 ## Build
 
-Requires Go 1.26 or newer.
+Requires the Go version in [`go.mod`](../go.mod) or newer.
 
 ```bash
 cd cmd/squidgate
@@ -27,6 +27,10 @@ go build -o squidgate
      "token": "YOUR_SERVICE_TOKEN"
    }
    ```
+
+   `root_endpoint` must use `https://`, except on this host (`localhost` or a loopback address). To send the token over plain HTTP anyway, for example inside a private container network, add `"allow_insecure_http": true`.
+
+   The token can be used to call the NetBird API, so make the file readable only by the user Squid runs helpers as.
 
 2. Ensure `squidgate` is executable and in your PATH.
 3. In your `squid.conf`, configure the external helper, passing the config file as its sole argument:
