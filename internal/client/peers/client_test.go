@@ -66,8 +66,12 @@ func TestFetch(t *testing.T) {
 			t.Errorf("%s is missing", ip)
 			continue
 		}
-		if ok, err := p.in([]byte("admin")); !errors.Is(err, wantErr) || ok != (wantErr == nil) {
-			t.Errorf("%s: got %v, %v, want error %v", ip, ok, err, wantErr)
+		wantMembership := Member
+		if wantErr != nil {
+			wantMembership = Unknown
+		}
+		if got, err := p.membership([]byte("admin")); !errors.Is(err, wantErr) || got != wantMembership {
+			t.Errorf("%s: got %v, %v, want %v, %v", ip, got, err, wantMembership, wantErr)
 		}
 	}
 }

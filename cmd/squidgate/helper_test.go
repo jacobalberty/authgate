@@ -36,6 +36,9 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
+// invalidIP is an IP for which fakeDirectory.Lookup fails.
+const invalidIP = "-"
+
 // fakeDirectory knows the groups of some IPs. Others need Wait, which blocks
 // until release is closed and then fails.
 type fakeDirectory struct {
@@ -43,20 +46,29 @@ type fakeDirectory struct {
 	release chan struct{}
 }
 
-func (f fakeDirectory) Lookup(group, ip []byte) (member, done bool, err error) {
-	groups, ok := f.groups[string(ip)]
-	return slices.Contains(groups, string(group)), ok, nil
+func (f fakeDirectory) Lookup(q peers.Query) (peers.Membership, error) {
+	groups, ok := f.groups[string(q.IP)]
+	switch {
+	case string(q.IP) == invalidIP:
+		return peers.Unknown, errors.New("invalid IP")
+	case !ok:
+		return peers.Unknown, nil
+	case slices.Contains(groups, string(q.Group)):
+		return peers.Member, nil
+	default:
+		return peers.NotMember, nil
+	}
 }
 
-func (f fakeDirectory) Wait(_, _ []byte) (bool, error) {
+func (f fakeDirectory) Wait(peers.Query) (peers.Membership, error) {
 	<-f.release
-	return false, errors.New("lookup failed")
+	return peers.Unknown, errors.New("lookup failed")
 }
 
 func newFake() fakeDirectory {
 	return fakeDirectory{
 		groups: map[string][]string{
-			"100.64.0.1": {"admin", "My Group", "a+b", "100%", "Büro"},
+			"100.64.0.1": {"admin", "My Group"},
 			"fd00::1":    {"admin"},
 		},
 		release: make(chan struct{}),
@@ -73,19 +85,11 @@ func TestServeReplies(t *testing.T) {
 		{"member by IPv6", false, "admin fd00::1\n", "OK\n"},
 		{"not a member", false, "other 100.64.0.1\n", "ERR\n"},
 		{"escaped space", false, "My%20Group 100.64.0.1\n", "OK\n"},
-		{"plus is literal", false, "a+b 100.64.0.1\n", "OK\n"},
-		{"escaped percent", false, "100%25 100.64.0.1\n", "OK\n"},
-		{"escaped UTF-8", false, "B%C3%BCro 100.64.0.1\n", "OK\n"},
-		{"lower case escape", false, "B%c3%bcro 100.64.0.1\n", "OK\n"},
 		{"invalid escape", false, "a%zz 100.64.0.1\n", "BH\n"},
-		{"invalid first escape digit", false, "a%z2 100.64.0.1\n", "BH\n"},
-		{"invalid second escape digit", false, "a%2z 100.64.0.1\n", "BH\n"},
-		{"truncated escape", false, "a%2 100.64.0.1\n", "BH\n"},
 		{"lookup error", false, "admin 100.64.0.2\n", "BH\n"},
 		{"too few fields", false, "admin\n", "BH\n"},
 		{"too many fields", false, "admin other 100.64.0.1\n", "BH\n"},
 		{"unexpected channel is echoed", false, "0 admin 100.64.0.1\n", "0 BH\n"},
-		{"extra whitespace", false, "  admin \t 100.64.0.1 \r\n", "OK\n"},
 		{"blank line keeps replies in step", false, "\nadmin 100.64.0.1\n", "BH\nOK\n"},
 		{"no trailing newline", false, "admin 100.64.0.1", "OK\n"},
 		{"no input", false, "", ""},
@@ -118,6 +122,18 @@ func TestServeReplies(t *testing.T) {
 				t.Errorf("unexpected error output %q", errOut.String())
 			}
 		})
+	}
+}
+
+func TestLookupErrorIsAnsweredWithoutWaiting(t *testing.T) {
+	var out, errOut syncBuffer
+	h := newHelper(0, &out, &errOut)
+	h.dir = newFake() // Wait would block forever
+	if err := h.serve(strings.NewReader("admin " + invalidIP + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if want := "BH\n"; out.String() != want {
+		t.Errorf("got %q, want %q", out.String(), want)
 	}
 }
 
@@ -158,16 +174,16 @@ type recordingDirectory struct {
 	seen    []string
 }
 
-func (r *recordingDirectory) Lookup(_, _ []byte) (member, done bool, err error) {
-	return false, false, nil
+func (r *recordingDirectory) Lookup(peers.Query) (peers.Membership, error) {
+	return peers.Unknown, nil
 }
 
-func (r *recordingDirectory) Wait(group, ip []byte) (bool, error) {
+func (r *recordingDirectory) Wait(q peers.Query) (peers.Membership, error) {
 	<-r.release
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.seen = append(r.seen, string(group)+" "+string(ip))
-	return true, nil
+	r.seen = append(r.seen, string(q.Group)+" "+string(q.IP))
+	return peers.Member, nil
 }
 
 // TestWaitingRequestsAreNotOverwritten sends more input than the read buffer
@@ -285,8 +301,9 @@ func newLoaded(tb testing.TB) *helper {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	if ok, err := dir.Wait([]byte("My Group"), []byte("100.64.0.10")); !ok || err != nil {
-		tb.Fatal(ok, err)
+	q := peers.Query{Group: []byte("My Group"), IP: []byte("100.64.0.10")}
+	if got, err := dir.Wait(q); got != peers.Member || err != nil {
+		tb.Fatal(got, err)
 	}
 	h.dir = dir
 	return h

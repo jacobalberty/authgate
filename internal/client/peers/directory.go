@@ -78,38 +78,28 @@ func newDirectory(fetch func(context.Context) (map[string]*peer, error), ttl tim
 	}
 }
 
-// Lookup reports whether the peer with this IP is in group, without waiting and,
-// for an IP in canonical form, without allocating. If done is false the answer
-// is not known yet and Wait must be used.
-//
-// An error means membership could not be determined and must not be treated as
-// "not a member".
-func (d *Directory) Lookup(group, ip []byte) (member, done bool, err error) {
-	s := d.current.Load()
+// Lookup answers q from memory. It does not wait and, for an IP in canonical
+// form, does not allocate. If it returns Unknown without an error, the answer is
+// not known yet and Wait must be used.
+func (d *Directory) Lookup(q Query) (Membership, error) {
+	s, age := d.usable()
 	if s == nil {
-		return false, false, nil
-	}
-	age := time.Since(s.asOf)
-	if age > d.ttl {
-		return false, false, nil
+		return Unknown, nil
 	}
 	if age >= d.refreshAge {
 		d.refresh()
 	}
-	p, err := s.find(ip)
-	if err != nil {
-		return false, true, err
+	membership, err := s.membership(q)
+	if err == nil && membership == Unknown && age < d.minGap {
+		// No peer has this IP, and the data is too recent to ask again.
+		return NotMember, nil
 	}
-	if p == nil {
-		// Possibly a new peer, unless the data is too recent to ask again.
-		return false, age < d.minGap, nil
-	}
-	member, err = p.in(group)
-	return member, true, err
+	return membership, err
 }
 
-// Wait is like Lookup, but fetches current data first if it can.
-func (d *Directory) Wait(group, ip []byte) (bool, error) {
+// Wait answers q after fetching current data, if it can. It returns an error
+// whenever the answer is Unknown.
+func (d *Directory) Wait(q Query) (Membership, error) {
 	if done := d.refresh(); done != nil {
 		<-done
 	}
@@ -117,27 +107,49 @@ func (d *Directory) Wait(group, ip []byte) (bool, error) {
 	lastErr := d.lastErr
 	d.mu.Unlock()
 
-	s := d.current.Load()
-	if s == nil || time.Since(s.asOf) > d.ttl {
+	s, _ := d.usable()
+	if s == nil {
 		if lastErr != nil {
-			return false, fmt.Errorf("%w: %w", errNoData, lastErr)
+			return Unknown, fmt.Errorf("%w: %w", errNoData, lastErr)
 		}
-		return false, errNoData
+		return Unknown, errNoData
 	}
-	p, err := s.find(ip)
-	if err != nil {
-		return false, err
+	membership, err := s.membership(q)
+	if err != nil || membership != Unknown {
+		return membership, err
 	}
-	if p == nil {
-		// With a failed refresh, this may be a peer we have not heard of yet.
-		if lastErr != nil {
-			return false, fmt.Errorf("unknown peer: %w", lastErr)
-		}
-		return false, nil
+	// No peer has this IP. With a failed refresh, it may be one we have not
+	// heard of yet.
+	if lastErr != nil {
+		return Unknown, fmt.Errorf("unknown peer: %w", lastErr)
 	}
-	return p.in(group)
+	return NotMember, nil
 }
 
+// usable returns the current snapshot and its age, or nil if there is none or it
+// expired.
+func (d *Directory) usable() (*snapshot, time.Duration) {
+	s := d.current.Load()
+	if s == nil {
+		return nil, 0
+	}
+	age := time.Since(s.asOf)
+	if age > d.ttl {
+		return nil, 0
+	}
+	return s, age
+}
+
+// membership returns Unknown without an error if no peer has the IP.
+func (s *snapshot) membership(q Query) (Membership, error) {
+	p, err := s.find(q.IP)
+	if err != nil || p == nil {
+		return Unknown, err
+	}
+	return p.membership(q.Group)
+}
+
+// find returns nil if no peer has the IP.
 func (s *snapshot) find(ip []byte) (*peer, error) {
 	if p, ok := s.peers[string(ip)]; ok {
 		return p, nil
@@ -150,14 +162,14 @@ func (s *snapshot) find(ip []byte) (*peer, error) {
 	return s.peers[addr.Unmap().String()], nil
 }
 
-func (p *peer) in(group []byte) (bool, error) {
+func (p *peer) membership(group []byte) (Membership, error) {
 	if p.err != nil {
-		return false, p.err
+		return Unknown, p.err
 	}
 	if slices.Contains(p.groups, string(group)) {
-		return true, nil
+		return Member, nil
 	}
-	return false, nil
+	return NotMember, nil
 }
 
 // refresh starts a fetch unless one is running. The returned channel is closed

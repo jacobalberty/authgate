@@ -55,16 +55,20 @@ func (f *fakeAPI) count() int {
 	return f.calls
 }
 
-// ask does what the helper does: look up, and wait if there is no answer yet.
-func ask(d *Directory, group, ip string) (bool, error) {
-	member, done, err := d.Lookup([]byte(group), []byte(ip))
-	if !done {
-		return d.Wait([]byte(group), []byte(ip))
-	}
-	return member, err
+func query(group, ip string) Query {
+	return Query{Group: []byte(group), IP: []byte(ip)}
 }
 
-func expect(t *testing.T, d *Directory, group, ip string, want bool) {
+// ask does what the helper does: look up, and wait if there is no answer yet.
+func ask(d *Directory, group, ip string) (Membership, error) {
+	membership, err := d.Lookup(query(group, ip))
+	if err != nil || membership != Unknown {
+		return membership, err
+	}
+	return d.Wait(query(group, ip))
+}
+
+func expect(t *testing.T, d *Directory, group, ip string, want Membership) {
 	t.Helper()
 	if got, err := ask(d, group, ip); err != nil || got != want {
 		t.Errorf("%s %s: got %v, %v, want %v", group, ip, got, err, want)
@@ -82,12 +86,12 @@ func TestLookup(t *testing.T) {
 		api, d := setup(t)
 		api.set("fd00::1", "All", "v6")
 
-		expect(t, d, "admin", "100.64.0.10", true) // waits for the first fetch
-		expect(t, d, "other", "100.64.0.10", false)
-		expect(t, d, "Admin", "100.64.0.10", false)
-		expect(t, d, "admin", "100.64.0.1", false) // prefix of a known IP
-		expect(t, d, "admin", "::ffff:100.64.0.10", true)
-		expect(t, d, "v6", "FD00:0:0::1", true)
+		expect(t, d, "admin", "100.64.0.10", Member) // waits for the first fetch
+		expect(t, d, "other", "100.64.0.10", NotMember)
+		expect(t, d, "Admin", "100.64.0.10", NotMember)
+		expect(t, d, "admin", "100.64.0.1", NotMember) // prefix of a known IP
+		expect(t, d, "admin", "::ffff:100.64.0.10", Member)
+		expect(t, d, "v6", "FD00:0:0::1", Member)
 		if _, err := ask(d, "admin", "-"); err == nil {
 			t.Error("expected an error for an invalid IP")
 		}
@@ -100,30 +104,30 @@ func TestLookup(t *testing.T) {
 func TestRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api, d := setup(t)
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 		api.set("100.64.0.10", "All")
 
 		time.Sleep(d.refreshAge)
 		// Answered from memory while the refresh runs in the background.
-		if member, done, err := d.Lookup([]byte("admin"), []byte("100.64.0.10")); !member || !done || err != nil {
-			t.Errorf("got %v, %v, %v", member, done, err)
+		if got, err := d.Lookup(query("admin", "100.64.0.10")); got != Member || err != nil {
+			t.Errorf("got %v, %v", got, err)
 		}
 		time.Sleep(time.Second)
-		expect(t, d, "admin", "100.64.0.10", false)
+		expect(t, d, "admin", "100.64.0.10", NotMember)
 	})
 }
 
 func TestIdleMakesNoCallsAndDoesNotServeOldData(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api, d := setup(t)
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 		api.set("100.64.0.10", "All")
 
 		time.Sleep(time.Hour)
 		if api.count() != 1 {
 			t.Errorf("got %d API calls, want 1", api.count())
 		}
-		expect(t, d, "admin", "100.64.0.10", false)
+		expect(t, d, "admin", "100.64.0.10", NotMember)
 	})
 }
 
@@ -150,11 +154,11 @@ func TestAgeCountsFromStartOfFetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api, d := setup(t)
 		api.latency = 5 * time.Second
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 
 		time.Sleep(d.ttl - 2*time.Second) // ttl + 3s after the fetch started
-		if _, done, _ := d.Lookup([]byte("admin"), []byte("100.64.0.10")); done {
-			t.Error("expired data was used")
+		if got, err := d.Lookup(query("admin", "100.64.0.10")); got != Unknown || err != nil {
+			t.Errorf("expired data was used: got %v, %v", got, err)
 		}
 	})
 }
@@ -165,8 +169,8 @@ func TestWaitKeepsMinimumGap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api, d := setup(t)
 		for range 5 {
-			if ok, err := d.Wait([]byte("admin"), []byte("100.64.0.2")); ok || err != nil {
-				t.Errorf("got %v, %v", ok, err)
+			if got, err := d.Wait(query("admin", "100.64.0.2")); got != NotMember || err != nil {
+				t.Errorf("got %v, %v", got, err)
 			}
 		}
 		if n := api.count(); n != 1 {
@@ -178,25 +182,25 @@ func TestWaitKeepsMinimumGap(t *testing.T) {
 func TestNewPeerIsFound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api, d := setup(t)
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 		api.set("100.64.0.2", "All", "admin")
 
 		time.Sleep(d.minGap)
-		expect(t, d, "admin", "100.64.0.2", true)
+		expect(t, d, "admin", "100.64.0.2", Member)
 	})
 }
 
 func TestOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api, d := setup(t)
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 		outage := errors.New("outage")
 		api.fail(outage)
 
 		// Known peers keep working for a while, unknown ones are not reported
 		// as "not a member".
 		time.Sleep(d.refreshAge)
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 		if _, err := ask(d, "admin", "100.64.0.2"); !errors.Is(err, outage) {
 			t.Errorf("unknown peer: got error %v", err)
 		}
@@ -208,7 +212,7 @@ func TestOutage(t *testing.T) {
 
 		api.fail(nil)
 		time.Sleep(maxRetry)
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 	})
 }
 
@@ -236,7 +240,7 @@ func TestBackoffResetsAndFailuresAreLogged(t *testing.T) {
 		mu.Unlock()
 
 		api.fail(nil)
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 		api.fail(outage)
 		time.Sleep(d.ttl + time.Second)
 		if _, err := ask(d, "admin", "100.64.0.10"); err == nil {
@@ -246,7 +250,7 @@ func TestBackoffResetsAndFailuresAreLogged(t *testing.T) {
 		// After a success, the first retry comes quickly again.
 		api.fail(nil)
 		time.Sleep(firstRetry)
-		expect(t, d, "admin", "100.64.0.10", true)
+		expect(t, d, "admin", "100.64.0.10", Member)
 	})
 }
 
@@ -280,7 +284,7 @@ func TestConcurrentWaitsShareOneFetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api, d := setup(t)
 		for range 50 {
-			go expect(t, d, "admin", "100.64.0.10", true)
+			go expect(t, d, "admin", "100.64.0.10", Member)
 		}
 		time.Sleep(time.Second)
 		if api.count() != 1 {
