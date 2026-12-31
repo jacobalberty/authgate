@@ -16,7 +16,8 @@ Available integrations—more to come. Add a new folder under `cmd/` with your t
 2. Add a new `cmd/<integration>` folder with your helper
 3. Write a `docs/<integration>.md` for it
 4. Update this table to include your integration
-5. Open a pull request
+5. Add tests. CI requires at least 90% statement coverage; check it with `./test/coverage.sh`
+6. Open a pull request
 
 ## License
 
