@@ -17,7 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jacobalberty/authgate/internal/client/peers"
+	"github.com/jacobalberty/authgate/internal/membership"
+	"github.com/jacobalberty/authgate/internal/netbird"
 )
 
 // syncBuffer is a strings.Builder that can be written to concurrently.
@@ -52,23 +53,23 @@ type fakeDirectory struct {
 	release chan struct{}
 }
 
-func (f fakeDirectory) Lookup(q peers.Query) (peers.Membership, error) {
+func (f fakeDirectory) Lookup(q membership.Query) (membership.Answer, error) {
 	groups, ok := f.groups[string(q.IP)]
 	switch {
 	case string(q.IP) == invalidIP:
-		return peers.Unknown, errors.New("invalid IP")
+		return membership.Unknown, errors.New("invalid IP")
 	case !ok:
-		return peers.Unknown, nil
+		return membership.Unknown, nil
 	case slices.Contains(groups, string(q.Group)):
-		return peers.Member, nil
+		return membership.Member, nil
 	default:
-		return peers.NotMember, nil
+		return membership.NotMember, nil
 	}
 }
 
-func (f fakeDirectory) Wait(peers.Query) (peers.Membership, error) {
+func (f fakeDirectory) Wait(membership.Query) (membership.Answer, error) {
 	<-f.release
-	return peers.Unknown, errors.New("lookup failed")
+	return membership.Unknown, errors.New("lookup failed")
 }
 
 func newFake() fakeDirectory {
@@ -177,16 +178,16 @@ type recordingDirectory struct {
 	seen    []string
 }
 
-func (r *recordingDirectory) Lookup(peers.Query) (peers.Membership, error) {
-	return peers.Unknown, nil
+func (r *recordingDirectory) Lookup(membership.Query) (membership.Answer, error) {
+	return membership.Unknown, nil
 }
 
-func (r *recordingDirectory) Wait(q peers.Query) (peers.Membership, error) {
+func (r *recordingDirectory) Wait(q membership.Query) (membership.Answer, error) {
 	<-r.release
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.seen = append(r.seen, string(q.Group)+" "+string(q.IP))
-	return peers.Member, nil
+	return membership.Member, nil
 }
 
 // TestWaitingRequestsAreNotOverwritten sends more input than the read buffer
@@ -328,9 +329,9 @@ func newLoaded(tb testing.TB) *helper {
 		tb.Fatal(err)
 	}
 	logger := newLogger(io.Discard)
-	dir := peers.NewDirectory(peers.NewClient(endpoint, "t"), time.Hour, logger)
-	q := peers.Query{Group: []byte("My Group"), IP: []byte("100.64.0.10")}
-	if got, err := dir.Wait(q); got != peers.Member || err != nil {
+	dir := membership.NewDirectory(netbird.NewClient(endpoint, "t"), time.Hour, logger)
+	q := membership.Query{Group: []byte("My Group"), IP: []byte("100.64.0.10")}
+	if got, err := dir.Wait(q); got != membership.Member || err != nil {
 		tb.Fatal(got, err)
 	}
 	return newHelper(dir, 10, io.Discard, logger)

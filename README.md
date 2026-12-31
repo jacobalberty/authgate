@@ -12,6 +12,8 @@ Available integrations—more to come. Add a new folder under `cmd/` with your t
 
 ## Contributing
 
+[Architecture](docs/architecture.md) explains how the code is organized.
+
 1. Fork the repo
 2. Add a new `cmd/<integration>` folder with your helper
 3. Write a `docs/<integration>.md` for it

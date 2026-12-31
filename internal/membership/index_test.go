@@ -1,20 +1,22 @@
-package peers
+package membership
 
 import (
 	"errors"
 	"testing"
+
+	"github.com/jacobalberty/authgate/internal/netbird"
 )
 
-func groups(names ...string) []Group {
-	var groups []Group
+func groups(names ...string) []netbird.Group {
+	var groups []netbird.Group
 	for _, name := range names {
-		groups = append(groups, Group{Name: name})
+		groups = append(groups, netbird.Group{Name: name})
 	}
 	return groups
 }
 
 func TestIndex(t *testing.T) {
-	idx, err := newIndex([]Peer{
+	idx, err := newIndex([]netbird.Peer{
 		{IP: "100.64.0.10", IPv6: "FD00:0::1", Groups: groups("All", "admin")},
 		{IP: "100.64.0.30"},
 		{IP: "100.64.0.40", Groups: groups("All", "admin"), ApprovalRequired: true},
@@ -27,7 +29,7 @@ func TestIndex(t *testing.T) {
 	}
 	tests := []struct {
 		name, group, ip string
-		want            Membership
+		want            Answer
 		err             error
 	}{
 		{"member", "admin", "100.64.0.10", Member, nil},
@@ -44,19 +46,19 @@ func TestIndex(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := idx.membership(query(tt.group, tt.ip))
+			got, err := idx.answer(query(tt.group, tt.ip))
 			if got != tt.want || !errors.Is(err, tt.err) {
 				t.Errorf("got %v, %v, want %v, %v", got, err, tt.want, tt.err)
 			}
 		})
 	}
-	if got, err := idx.membership(query("admin", "-")); got != Unknown || err == nil {
+	if got, err := idx.answer(query("admin", "-")); got != Unknown || err == nil {
 		t.Errorf("invalid IP: got %v, %v", got, err)
 	}
 }
 
 func TestIndexDetectsRestrictedToken(t *testing.T) {
-	for name, peers := range map[string][]Peer{
+	for name, peers := range map[string][]netbird.Peer{
 		"no peers":             nil,
 		"peers without groups": {{IP: "100.64.0.1"}, {IP: "100.64.0.2"}},
 	} {

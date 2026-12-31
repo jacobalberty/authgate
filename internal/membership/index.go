@@ -1,9 +1,11 @@
-package peers
+package membership
 
 import (
 	"errors"
 	"net/netip"
 	"slices"
+
+	"github.com/jacobalberty/authgate/internal/netbird"
 )
 
 var (
@@ -31,8 +33,8 @@ type entry struct {
 	err error
 }
 
-func newIndex(peers []Peer) (index, error) {
-	if !slices.ContainsFunc(peers, func(p Peer) bool { return len(p.Groups) > 0 }) {
+func newIndex(peers []netbird.Peer) (index, error) {
+	if !slices.ContainsFunc(peers, func(p netbird.Peer) bool { return len(p.Groups) > 0 }) {
 		return nil, errRestrictedToken
 	}
 	idx := make(index, len(peers))
@@ -44,7 +46,7 @@ func newIndex(peers []Peer) (index, error) {
 	return idx, nil
 }
 
-func newEntry(p Peer) *entry {
+func newEntry(p netbird.Peer) *entry {
 	if p.ApprovalRequired || p.LoginExpired {
 		return &entry{err: errNotUsable}
 	}
@@ -70,8 +72,8 @@ func (idx index) add(ip string, e *entry) {
 	idx[key] = e
 }
 
-// membership returns Unknown without an error if no peer has the IP.
-func (idx index) membership(q Query) (Membership, error) {
+// answer returns Unknown without an error if no peer has the IP.
+func (idx index) answer(q Query) (Answer, error) {
 	e, err := idx.find(q.IP)
 	if err != nil || e == nil {
 		return Unknown, err

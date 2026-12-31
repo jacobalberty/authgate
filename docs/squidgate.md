@@ -79,7 +79,7 @@ configuration_includes_quoted_values off
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `root_endpoint` | required | URL of the NetBird management API. Must use `https://`, except on this host (`localhost` or a loopback address) |
-| `token` | required | API token |
+| `token` | required | NetBird personal access token (`nbp_…`), best that of a service user |
 | `concurrency` | `0` | Must equal `concurrency=` in `external_acl_type`, or `0` if that is not set |
 | `ttl` | `"30s"` | How long peer data may be used, at least `"10s"`, see [Caching](#caching) |
 | `allow_insecure_http` | `false` | Allow `http://` for other hosts, for example inside a private container network. This sends the token unencrypted |
