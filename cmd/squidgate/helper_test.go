@@ -99,7 +99,12 @@ func TestServeReplies(t *testing.T) {
 			dir := newFake()
 			close(dir.release)
 			var out, errOut syncBuffer
-			h := &helper{dir: dir, concurrent: tt.concurrent, out: &out, errOut: &errOut}
+			concurrency := 0
+			if tt.concurrent {
+				concurrency = 10
+			}
+			h := newHelper(concurrency, &out, &errOut)
+			h.dir = dir
 			if err := h.serve(strings.NewReader(tt.in)); err != nil {
 				t.Fatal(err)
 			}
@@ -118,7 +123,8 @@ func TestServeReplies(t *testing.T) {
 func TestSlowLookupDoesNotBlockChannels(t *testing.T) {
 	dir := newFake()
 	var out, errOut syncBuffer
-	h := &helper{dir: dir, concurrent: true, out: &out, errOut: &errOut}
+	h := newHelper(10, &out, &errOut)
+	h.dir = dir
 	in, input := io.Pipe()
 	served := make(chan error)
 	go func() { served <- h.serve(in) }()
@@ -143,8 +149,24 @@ func TestSlowLookupDoesNotBlockChannels(t *testing.T) {
 	}
 }
 
+// TestMoreChannelsThanConfigured checks that all requests are still answered.
+func TestMoreChannelsThanConfigured(t *testing.T) {
+	dir := newFake()
+	var out, errOut syncBuffer
+	h := newHelper(2, &out, &errOut)
+	h.dir = dir
+	time.AfterFunc(20*time.Millisecond, func() { close(dir.release) })
+	if err := h.serve(strings.NewReader(strings.Repeat("7 admin 100.64.0.2\n", 20))); err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Repeat("7 BH\n", 20); out.String() != want {
+		t.Errorf("got %q, want %q", out.String(), want)
+	}
+}
+
 func TestServeReportsOversizedLine(t *testing.T) {
-	h := &helper{dir: newFake(), out: io.Discard, errOut: io.Discard}
+	h := newHelper(0, io.Discard, io.Discard)
+	h.dir = newFake()
 	if err := h.serve(strings.NewReader(strings.Repeat("a", 70_000) + "\n")); err == nil {
 		t.Fatal("expected an error")
 	}
@@ -155,7 +177,8 @@ type brokenWriter struct{}
 func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestServeReportsWriteError(t *testing.T) {
-	h := &helper{dir: newFake(), out: brokenWriter{}, errOut: io.Discard}
+	h := newHelper(0, brokenWriter{}, io.Discard)
+	h.dir = newFake()
 	if err := h.serve(strings.NewReader("admin 100.64.0.1\n")); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("got %v", err)
 	}
@@ -171,7 +194,7 @@ func newAPI(tb testing.TB) string {
 
 // TestStart covers the path from config file to reply.
 func TestStart(t *testing.T) {
-	cfg, err := json.Marshal(Config{RootEndpoint: newAPI(t), Token: "t", Concurrency: true})
+	cfg, err := json.Marshal(Config{RootEndpoint: newAPI(t), Token: "t", Concurrency: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +217,7 @@ func TestStart(t *testing.T) {
 
 // newLoaded returns a helper using a real directory that has been loaded.
 func newLoaded(tb testing.TB) *helper {
-	h := &helper{concurrent: true, out: io.Discard, errOut: io.Discard}
+	h := newHelper(10, io.Discard, io.Discard)
 	dir, err := peers.NewDirectory(newAPI(tb), "t", time.Hour, h.logf)
 	if err != nil {
 		tb.Fatal(err)

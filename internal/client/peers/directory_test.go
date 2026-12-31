@@ -70,7 +70,7 @@ func expect(t *testing.T, d *Directory, group, ip string, want bool) {
 func setup(t *testing.T) (*fakeAPI, *Directory) {
 	api := &fakeAPI{latency: 100 * time.Millisecond}
 	api.set("100.64.0.10", "All", "admin")
-	return api, newDirectory(api.fetch, DefaultRefreshInterval, t.Logf)
+	return api, newDirectory(api.fetch, DefaultTTL, t.Logf)
 }
 
 func TestLookup(t *testing.T) {
@@ -99,7 +99,7 @@ func TestRefresh(t *testing.T) {
 		expect(t, d, "admin", "100.64.0.10", true)
 		api.set("100.64.0.10", "All")
 
-		time.Sleep(d.interval)
+		time.Sleep(d.refreshAge)
 		// Answered from memory while the refresh runs in the background.
 		if member, done, err := d.Lookup([]byte("admin"), []byte("100.64.0.10")); !member || !done || err != nil {
 			t.Errorf("got %v, %v, %v", member, done, err)
@@ -143,13 +143,13 @@ func TestOutage(t *testing.T) {
 
 		// Known peers keep working for a while, unknown ones are not reported
 		// as "not a member".
-		time.Sleep(d.interval)
+		time.Sleep(d.refreshAge)
 		expect(t, d, "admin", "100.64.0.10", true)
 		if _, err := ask(d, "admin", "100.64.0.2"); !errors.Is(err, outage) {
 			t.Errorf("unknown peer: got error %v", err)
 		}
 
-		time.Sleep(d.maxAge)
+		time.Sleep(d.ttl)
 		if _, err := ask(d, "admin", "100.64.0.10"); !errors.Is(err, errNoData) || !errors.Is(err, outage) {
 			t.Errorf("old data: got error %v", err)
 		}

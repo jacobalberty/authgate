@@ -25,13 +25,20 @@ go build -o squidgate
    {
      "root_endpoint": "https://api.netbird.io",
      "token": "YOUR_SERVICE_TOKEN",
-     "concurrency": true
+     "concurrency": 100,
+     "ttl": "30s"
    }
    ```
 
    `root_endpoint` must use `https://`, except on this host (`localhost` or a loopback address). To send the token over plain HTTP anyway, for example inside a private container network, add `"allow_insecure_http": true`.
 
-   `concurrency` must be `true` exactly if `external_acl_type` sets `concurrency=`, as in the example below. It defaults to `false`.
+   | Setting | Default | Meaning |
+   |---------|---------|---------|
+   | `root_endpoint` | required | URL of the NetBird management API |
+   | `token` | required | API token |
+   | `concurrency` | `0` | Must equal `concurrency=` in `external_acl_type`, or `0` if that is not set |
+   | `ttl` | `"30s"` | How long peer data may be used, at least `"10s"`, see [Caching](#caching) |
+   | `allow_insecure_http` | `false` | Allow plain HTTP, see below |
 
    The token can be used to call the NetBird API, so make the file readable only by the user Squid runs helpers as.
 
@@ -70,13 +77,19 @@ go build -o squidgate
 
 ## Caching
 
-`squidgate` loads all peers when it starts and answers from memory. A lookup that finds the data older than `refresh_interval` (default `"15s"`, at least `"5s"`) starts a refresh in the background. Data older than twice that is never used: the lookup waits for fresh data, and gets `BH` if there is none. While Squid sends no lookups, no API calls are made.
+`squidgate` loads all peers when it starts and answers from memory. A lookup that finds the data older than half of `ttl` starts a refresh in the background. Data older than `ttl` is never used: the lookup waits for fresh data, and gets `BH` if there is none. While Squid sends no lookups, no API calls are made.
 
-A change in NetBird, such as removing a peer from a group, therefore takes effect after at most twice the `refresh_interval` plus Squid's `ttl`. With the values above that is 35 seconds.
+A change in NetBird, such as removing a peer from a group, therefore takes effect after at most the `ttl` in `squidgate.json` plus the `ttl=` in `squid.conf`. With the values above that is 35 seconds.
 
-Each helper process loads its own copy. `concurrency=` lets one process answer everything, so keep `children-max=1`. `children-startup=1` loads the peers before the first request. If NetBird's API rate limit is enabled, its default of 6 requests per minute is enough for one process, but not for several.
+| To | Change |
+|----|--------|
+| Apply changes in NetBird sooner | Lower both |
+| Make fewer NetBird API calls, or load a very large account less often | Raise `ttl` in `squidgate.json` |
+| Send fewer lookups from Squid to `squidgate` | Raise `ttl=` in `squid.conf`. Lookups are cheap, so this rarely matters |
 
-To upgrade from a version without `concurrency`, change `squid.conf` and `squidgate.json` together. If only one of them is changed, every lookup gets `BH` and access is denied.
+Each helper process loads its own copy. `concurrency=` lets one process answer everything, so keep `children-max=1`. `children-startup=1` loads the peers before the first request. A process makes at most three API calls per `ttl`, so 6 per minute with the default. That is also NetBird's default API rate limit, if enabled. A lower `ttl` or more processes can exceed it.
+
+To turn on `concurrency`, change `squid.conf` and `squidgate.json` together. If only one of them is changed, every lookup gets `BH` and access is denied.
 
 ## Replies
 

@@ -33,8 +33,8 @@ func start(in io.Reader, out, errOut io.Writer, args []string) error {
 		return err
 	}
 
-	h := &helper{concurrent: config.Concurrency, out: out, errOut: errOut}
-	h.dir, err = peers.NewDirectory(config.RootEndpoint, config.Token, config.refreshInterval(), h.logf)
+	h := newHelper(config.Concurrency, out, errOut)
+	h.dir, err = peers.NewDirectory(config.RootEndpoint, config.Token, config.ttl(), h.logf)
 	if err != nil {
 		return err
 	}

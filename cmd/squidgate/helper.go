@@ -21,8 +21,8 @@ const (
 )
 
 var (
-	errMalformed        = errors.New(`malformed request, expected "<group> <ip>"; if external_acl_type sets concurrency=, set "concurrency": true in the config`)
-	errMalformedChannel = errors.New(`malformed request, expected "<channel> <group> <ip>"; with "concurrency": true in the config, external_acl_type must set concurrency=`)
+	errMalformed        = errors.New(`malformed request, expected "<group> <ip>"; if external_acl_type sets concurrency=, set "concurrency" to the same number in the config`)
+	errMalformedChannel = errors.New(`malformed request, expected "<channel> <group> <ip>"; with "concurrency" set in the config, external_acl_type must set concurrency= to the same number`)
 	errEscape           = errors.New("invalid URL escape in group name")
 )
 
@@ -37,7 +37,9 @@ type helper struct {
 	// concurrent means that each request starts with a channel ID, and that
 	// replies may be sent in any order.
 	concurrent bool
-	errOut     io.Writer
+	// waiting limits how many requests wait for the API at the same time.
+	waiting chan struct{}
+	errOut  io.Writer
 
 	pending sync.WaitGroup
 
@@ -45,6 +47,17 @@ type helper struct {
 	out      io.Writer
 	buf      []byte
 	writeErr error
+}
+
+// newHelper returns a helper without a directory, which must be set before use.
+// concurrency is the number of channels Squid uses, or 0 for none.
+func newHelper(concurrency int, out, errOut io.Writer) *helper {
+	return &helper{
+		concurrent: concurrency > 0,
+		waiting:    make(chan struct{}, concurrency),
+		out:        out,
+		errOut:     errOut,
+	}
 }
 
 // serve answers every line read from in with exactly one line on out, which is
@@ -107,7 +120,11 @@ func (h *helper) handle(line []byte) {
 }
 
 func (h *helper) waitAsync(channel, group, ip []byte) {
+	// Squid has at most one request per channel, so this only blocks if it was
+	// configured with more channels than we were.
+	h.waiting <- struct{}{}
 	h.pending.Go(func() {
+		defer func() { <-h.waiting }()
 		member, err := h.dir.Wait(group, ip)
 		h.reply(channel, member, err)
 	})

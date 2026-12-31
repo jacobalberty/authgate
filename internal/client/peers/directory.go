@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	// DefaultRefreshInterval keeps the number of API calls below NetBird's
-	// default rate limit of 6 per minute, see minGap.
-	DefaultRefreshInterval = 15 * time.Second
+	// DefaultTTL keeps the number of API calls within NetBird's default rate
+	// limit of 6 per minute, see minGap.
+	DefaultTTL = 30 * time.Second
 
 	firstRetry = time.Second
 	maxRetry   = 30 * time.Second
@@ -24,17 +24,17 @@ var errNoData = errors.New("no current peer data")
 
 // Directory answers group lookups from a copy of all peers held in memory.
 //
-// There is no background polling: a lookup that finds the copy older than the
-// refresh interval starts a refresh, so an idle Directory makes no API calls.
+// There is no background polling: a lookup that finds the copy older than half
+// its TTL starts a refresh, so an idle Directory makes no API calls.
 type Directory struct {
 	fetch func(context.Context) (map[string]*peer, error)
 	logf  func(format string, args ...any)
 
-	// interval is the age at which the copy is refreshed in the background.
-	interval time.Duration
-	// maxAge is the age after which the copy is no longer used. It bounds how
-	// long a change in NetBird can go unnoticed.
-	maxAge time.Duration
+	// ttl is the age after which the copy is no longer used. It bounds how long
+	// a change in NetBird can go unnoticed.
+	ttl time.Duration
+	// refreshAge is the age at which the copy is refreshed in the background.
+	refreshAge time.Duration
 	// minGap is the least time between the starts of two successful fetches.
 	// Requests for unknown IPs could otherwise cause one each.
 	minGap time.Duration
@@ -58,23 +58,23 @@ type snapshot struct {
 // NewDirectory returns a Directory for the NetBird management API at rootEP and
 // starts loading it. logf receives failures to load and may be called at any
 // time from another goroutine.
-func NewDirectory(rootEP, token string, interval time.Duration, logf func(format string, args ...any)) (*Directory, error) {
+func NewDirectory(rootEP, token string, ttl time.Duration, logf func(format string, args ...any)) (*Directory, error) {
 	c, err := newClient(rootEP, token)
 	if err != nil {
 		return nil, err
 	}
-	d := newDirectory(c.fetch, interval, logf)
+	d := newDirectory(c.fetch, ttl, logf)
 	d.refresh()
 	return d, nil
 }
 
-func newDirectory(fetch func(context.Context) (map[string]*peer, error), interval time.Duration, logf func(string, ...any)) *Directory {
+func newDirectory(fetch func(context.Context) (map[string]*peer, error), ttl time.Duration, logf func(string, ...any)) *Directory {
 	return &Directory{
-		fetch:    fetch,
-		logf:     logf,
-		interval: interval,
-		maxAge:   2 * interval,
-		minGap:   interval * 2 / 3,
+		fetch:      fetch,
+		logf:       logf,
+		ttl:        ttl,
+		refreshAge: ttl / 2,
+		minGap:     ttl / 3,
 	}
 }
 
@@ -90,10 +90,10 @@ func (d *Directory) Lookup(group, ip []byte) (member, done bool, err error) {
 		return false, false, nil
 	}
 	age := time.Since(s.asOf)
-	if age > d.maxAge {
+	if age > d.ttl {
 		return false, false, nil
 	}
-	if age >= d.interval {
+	if age >= d.refreshAge {
 		d.refresh()
 	}
 	p, err := s.find(ip)
@@ -118,7 +118,7 @@ func (d *Directory) Wait(group, ip []byte) (bool, error) {
 	d.mu.Unlock()
 
 	s := d.current.Load()
-	if s == nil || time.Since(s.asOf) > d.maxAge {
+	if s == nil || time.Since(s.asOf) > d.ttl {
 		if lastErr != nil {
 			return false, fmt.Errorf("%w: %w", errNoData, lastErr)
 		}
