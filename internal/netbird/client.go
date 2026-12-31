@@ -1,5 +1,6 @@
-// Package peers answers which groups a NetBird peer is in.
-package peers
+// Package netbird is a client for the part of the NetBird management API that is
+// needed here.
+package netbird
 
 import (
 	"context"
@@ -21,7 +22,7 @@ const (
 	maxResponseBytes = 64 << 20
 )
 
-// Peer is the part of a peer in the NetBird API that is needed here.
+// Peer is a peer in a NetBird account.
 type Peer struct {
 	IP               string  `json:"ip"`
 	IPv6             string  `json:"ipv6"`
@@ -30,6 +31,7 @@ type Peer struct {
 	LoginExpired     bool    `json:"login_expired"`
 }
 
+// Group is a group that a peer is in.
 type Group struct {
 	Name string `json:"name"`
 }
@@ -42,11 +44,12 @@ type Client struct {
 	http          *http.Client
 }
 
-// NewClient returns a client for the management API at endpoint.
+// NewClient returns a client for the management API at endpoint. token is a
+// personal access token, also that of a service user.
 func NewClient(endpoint *url.URL, token string) *Client {
 	return &Client{
 		peersURL:      endpoint.JoinPath(peersPath).String(),
-		authorization: "Bearer " + token,
+		authorization: "Token " + token,
 		maxBytes:      maxResponseBytes,
 		http: &http.Client{
 			Timeout: requestTimeout,

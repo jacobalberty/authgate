@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 
-	"github.com/jacobalberty/authgate/internal/client/peers"
+	"github.com/jacobalberty/authgate/internal/membership"
 )
 
 // This file has the text format of the Squid external ACL helper protocol:
@@ -34,13 +34,13 @@ var (
 // request is one line from Squid. It refers to the memory of that line.
 type request struct {
 	channel []byte // empty if there is none
-	query   peers.Query
+	query   membership.Query
 }
 
 func (r request) clone() request {
 	return request{
 		channel: bytes.Clone(r.channel),
-		query: peers.Query{
+		query: membership.Query{
 			Group: bytes.Clone(r.query.Group),
 			IP:    bytes.Clone(r.query.IP),
 		},
@@ -76,25 +76,25 @@ func parseRequest(line []byte, concurrent bool) (request, error) {
 	if !ok {
 		return req, errEscape
 	}
-	req.query = peers.Query{Group: group, IP: ip}
+	req.query = membership.Query{Group: group, IP: ip}
 	return req, nil
 }
 
 // appendReply appends the reply line for a channel, which may be empty, to buf.
-func appendReply(buf, channel []byte, membership peers.Membership) []byte {
+func appendReply(buf, channel []byte, answer membership.Answer) []byte {
 	if len(channel) > 0 {
 		buf = append(buf, channel...)
 		buf = append(buf, ' ')
 	}
-	buf = append(buf, result(membership)...)
+	buf = append(buf, result(answer)...)
 	return append(buf, '\n')
 }
 
-func result(membership peers.Membership) string {
-	switch membership {
-	case peers.Member:
+func result(answer membership.Answer) string {
+	switch answer {
+	case membership.Member:
 		return resultMatch
-	case peers.NotMember:
+	case membership.NotMember:
 		return resultNoMatch
 	default:
 		return resultBroken

@@ -1,4 +1,4 @@
-package peers
+package membership
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/jacobalberty/authgate/internal/netbird"
 )
 
 // fakeSource has one peer per IP.
@@ -22,12 +24,12 @@ type fakeSource struct {
 	calls  int
 }
 
-func (f *fakeSource) Peers(context.Context) ([]Peer, error) {
+func (f *fakeSource) Peers(context.Context) ([]netbird.Peer, error) {
 	f.mu.Lock()
 	f.calls++
-	var peers []Peer
+	var peers []netbird.Peer
 	for ip, names := range f.groups {
-		peers = append(peers, Peer{IP: ip, Groups: groups(names...)})
+		peers = append(peers, netbird.Peer{IP: ip, Groups: groups(names...)})
 	}
 	err := f.err
 	f.mu.Unlock()
@@ -58,15 +60,15 @@ func query(group, ip string) Query {
 }
 
 // ask does what the helper does: look up, and wait if there is no answer yet.
-func ask(d *Directory, group, ip string) (Membership, error) {
-	membership, err := d.Lookup(query(group, ip))
-	if err != nil || membership != Unknown {
-		return membership, err
+func ask(d *Directory, group, ip string) (Answer, error) {
+	answer, err := d.Lookup(query(group, ip))
+	if err != nil || answer != Unknown {
+		return answer, err
 	}
 	return d.Wait(query(group, ip))
 }
 
-func expect(t *testing.T, d *Directory, group, ip string, want Membership) {
+func expect(t *testing.T, d *Directory, group, ip string, want Answer) {
 	t.Helper()
 	if got, err := ask(d, group, ip); err != nil || got != want {
 		t.Errorf("%s %s: got %v, %v, want %v", group, ip, got, err, want)
@@ -196,7 +198,7 @@ func TestNewPeerIsFound(t *testing.T) {
 		expect(t, d, "admin", "100.64.0.10", Member)
 		api.set("100.64.0.2", "All", "admin")
 
-		time.Sleep(d.minGap)
+		time.Sleep(d.loader.minGap)
 		expect(t, d, "admin", "100.64.0.2", Member)
 	})
 }

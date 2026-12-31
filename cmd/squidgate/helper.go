@@ -7,13 +7,13 @@ import (
 	"log"
 	"sync"
 
-	"github.com/jacobalberty/authgate/internal/client/peers"
+	"github.com/jacobalberty/authgate/internal/membership"
 )
 
-// directory is implemented by peers.Directory.
+// directory is implemented by membership.Directory.
 type directory interface {
-	Lookup(peers.Query) (peers.Membership, error)
-	Wait(peers.Query) (peers.Membership, error)
+	Lookup(membership.Query) (membership.Answer, error)
+	Wait(membership.Query) (membership.Answer, error)
 }
 
 type helper struct {
@@ -66,14 +66,14 @@ func (h *helper) serve(in io.Reader) error {
 func (h *helper) handle(line []byte) {
 	req, err := parseRequest(line, h.concurrent)
 	if err != nil {
-		h.reply(req.channel, peers.Unknown, err)
+		h.reply(req.channel, membership.Unknown, err)
 		return
 	}
 
-	membership, err := h.dir.Lookup(req.query)
+	answer, err := h.dir.Lookup(req.query)
 	switch {
-	case err != nil || membership != peers.Unknown:
-		h.reply(req.channel, membership, err)
+	case err != nil || answer != membership.Unknown:
+		h.reply(req.channel, answer, err)
 	case h.concurrent:
 		// Do not hold up the other channels.
 		h.waitAsync(req.clone())
@@ -83,8 +83,8 @@ func (h *helper) handle(line []byte) {
 }
 
 func (h *helper) wait(req request) {
-	membership, err := h.dir.Wait(req.query)
-	h.reply(req.channel, membership, err)
+	answer, err := h.dir.Wait(req.query)
+	h.reply(req.channel, answer, err)
 }
 
 func (h *helper) waitAsync(req request) {
@@ -97,15 +97,15 @@ func (h *helper) waitAsync(req request) {
 	})
 }
 
-func (h *helper) reply(channel []byte, membership peers.Membership, err error) {
+func (h *helper) reply(channel []byte, answer membership.Answer, err error) {
 	if err != nil {
 		h.logger.Printf("error checking group: %v", err)
-		membership = peers.Unknown
+		answer = membership.Unknown
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.buf = appendReply(h.buf[:0], channel, membership)
+	h.buf = appendReply(h.buf[:0], channel, answer)
 	if _, err := h.out.Write(h.buf); err != nil && h.writeErr == nil {
 		h.writeErr = fmt.Errorf("error writing reply: %w", err)
 	}

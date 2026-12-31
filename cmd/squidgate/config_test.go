@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jacobalberty/authgate/internal/client/peers"
+	"github.com/jacobalberty/authgate/internal/membership"
 )
 
 func TestLoadSettings(t *testing.T) {
@@ -64,7 +64,7 @@ func TestParseSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.endpoint.String() != file.RootEndpoint || got.token != "t" || got.concurrency != 0 || got.ttl != peers.DefaultTTL {
+	if got.endpoint.String() != file.RootEndpoint || got.token != "t" || got.concurrency != 0 || got.ttl != membership.DefaultTTL {
 		t.Errorf("unexpected defaults %+v", got)
 	}
 

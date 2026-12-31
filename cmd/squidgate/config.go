@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jacobalberty/authgate/internal/client/peers"
+	"github.com/jacobalberty/authgate/internal/membership"
 )
 
 const minTTL = 10 * time.Second
@@ -116,7 +116,7 @@ func isLoopback(host string) bool {
 
 func parseTTL(ttl string) (time.Duration, error) {
 	if ttl == "" {
-		return peers.DefaultTTL, nil
+		return membership.DefaultTTL, nil
 	}
 	d, err := time.ParseDuration(ttl)
 	if err != nil || d < minTTL {

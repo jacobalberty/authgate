@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jacobalberty/authgate/internal/client/peers"
+	"github.com/jacobalberty/authgate/internal/membership"
 )
 
 func TestParseRequest(t *testing.T) {
@@ -56,23 +56,23 @@ func TestParseRequest(t *testing.T) {
 }
 
 func TestAppendReply(t *testing.T) {
-	var unset peers.Membership
+	var unset membership.Answer
 	tests := []struct {
-		channel    string
-		membership peers.Membership
-		want       string
+		channel string
+		answer  membership.Answer
+		want    string
 	}{
-		{"", peers.Member, "OK\n"},
-		{"", peers.NotMember, "ERR\n"},
-		{"", peers.Unknown, "BH\n"},
-		{"12", peers.Member, "12 OK\n"},
+		{"", membership.Member, "OK\n"},
+		{"", membership.NotMember, "ERR\n"},
+		{"", membership.Unknown, "BH\n"},
+		{"12", membership.Member, "12 OK\n"},
 		// Anything else must not count as "not in the group".
 		{"", unset, "BH\n"},
-		{"", peers.Membership(99), "BH\n"},
+		{"", membership.Answer(99), "BH\n"},
 	}
 	for _, tt := range tests {
-		if got := string(appendReply(nil, []byte(tt.channel), tt.membership)); got != tt.want {
-			t.Errorf("%q, %v: got %q, want %q", tt.channel, tt.membership, got, tt.want)
+		if got := string(appendReply(nil, []byte(tt.channel), tt.answer)); got != tt.want {
+			t.Errorf("%q, %v: got %q, want %q", tt.channel, tt.answer, got, tt.want)
 		}
 	}
 }

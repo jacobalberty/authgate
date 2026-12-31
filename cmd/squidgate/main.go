@@ -7,7 +7,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/jacobalberty/authgate/internal/client/peers"
+	"github.com/jacobalberty/authgate/internal/membership"
+	"github.com/jacobalberty/authgate/internal/netbird"
 )
 
 const defaultConfigFile = "squidgate.json"
@@ -33,8 +34,8 @@ func run(args []string, in io.Reader, out io.Writer, logger *log.Logger) error {
 		return err
 	}
 
-	client := peers.NewClient(settings.endpoint, settings.token)
-	directory := peers.NewDirectory(client, settings.ttl, logger)
+	client := netbird.NewClient(settings.endpoint, settings.token)
+	directory := membership.NewDirectory(client, settings.ttl, logger)
 	directory.Preload()
 
 	return newHelper(directory, settings.concurrency, out, logger).serve(in)

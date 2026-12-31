@@ -1,4 +1,4 @@
-package peers
+package netbird
 
 import (
 	"net/http"
@@ -30,7 +30,7 @@ func body(s string) http.HandlerFunc {
 
 func TestPeers(t *testing.T) {
 	c := testClient(t, "", func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Authorization"); got != "Bearer nbp_test" {
+		if got := r.Header.Get("Authorization"); got != "Token nbp_test" {
 			t.Errorf("unexpected Authorization header %q", got)
 		}
 		if r.URL.RawQuery != "" {
