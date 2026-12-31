@@ -1,185 +1,148 @@
 # Squidgate + Docker — Intercept-Proxy Quick-Start
 
-A complete guide to run **squidgate** with an intercepting Squid proxy for NetBird peers, providing three policy levels:
+A guide to running **squidgate** with an intercepting Squid proxy for NetBird peers. The peer's NetBird group decides its policy:
 
-| Tag                | Client capabilities                                                     |
-|--------------------|------------------------------------------------------------------------|
-| **internet-block** | No web access (captive portal or quarantine)                           |
-| **internet-filter**| Only allow-listed sites and block downloads with dangerous extensions  |
-| **internet-open**  | Full internet access without restrictions                               |
+| Group               | Client capabilities |
+|---------------------|---------------------|
+| **internet-block**  | No web access |
+| **internet-filter** | Only allow-listed sites, and no downloads with dangerous extensions over plain HTTP |
+| **internet-open**   | Any website |
 
-`squidgate` queries NetBird to determine each peer’s tag, and Squid enforces policies based on that tag.
+Peers in none of these groups have no web access. If a peer is in more than one, **internet-block** wins over **internet-open**, which wins over **internet-filter**.
+
+Everything here is in [`examples/intercept`](https://github.com/jacobalberty/authgate/tree/main/examples/intercept).
 
 ---
 
-## 1  Repository Layout
+## 1  How it works
+
+NetBird routes the peers' internet traffic to this host, the *exit node*. Three containers share one network namespace:
+
+- **netns** redirects TCP port 80 and 443 from the NetBird interface to Squid, and drops everything else peers try to route through it.
+- **squid** asks `squidgate` for the peer's group and applies the policy. HTTPS is not decrypted; Squid only reads the server name (SNI).
+- **netbird** is the NetBird agent.
+
+Because everything else is dropped:
+
+- **QUIC (HTTP/3)** does not work, and browsers fall back to HTTPS over TCP.
+- **IPv6** internet traffic is blocked, and clients fall back to IPv4.
+- **DNS** servers that peers reach *through the exit node* must be listed in `DNS_SERVERS` (see step 4). Without that, peers using, say, `1.1.1.1` cannot resolve names.
+- Other protocols, such as SSH to the internet, do not work through this exit node.
+
+---
+
+## 2  Layout
+
 ```
-infra/
+examples/intercept/
 ├── compose.yaml
+├── .env                       # you create this
 ├── netns/
-│   ├── Dockerfile             # builds netns container with iptables
-│   └── intercept-rules.sh     # redirects HTTP/HTTPS to Squid
+│   ├── Dockerfile             # container with iptables
+│   └── intercept-rules.sh     # redirects web traffic, drops the rest
 ├── squid/
-│   ├── conf/squid.conf        # Squid configuration
+│   ├── conf/squid.conf
 │   ├── policies/
-│   │   ├── allowlist.txt      # domains allowed for "filter" tag
-│   │   └── dangerous_ext.txt   # regex of file extensions to block
-│   ├── ssl_db/                # persisted SSL cert DB for ssl-bump
-│   ├── spool/                 # Squid cache_dir and swap space
+│   │   ├── allowlist.txt      # domains allowed for internet-filter
+│   │   └── dangerous_ext.txt  # regex of file extensions to block
+│   ├── ssl/ca.pem             # you create this: CA certificate and key
+│   ├── spool/                 # Squid state, including the certificate DB
 │   └── log/                   # access.log, cache.log
 └── squidgate/
-    ├── squidgate             # compiled Go binary
-    └── squidgate.json        # NetBird API token config
+    ├── squidgate              # you create this: the binary
+    └── squidgate.json         # you create this: NetBird API config
 ```
-Adapt paths if you clone from `examples/intercept`; the structure must match your volume mounts.
+
+Run the remaining steps from `examples/intercept`.
 
 ---
 
-## 2  netns Container: Intercept Rules
-**intercept-rules.sh** (placed in `netns/`):
+## 3  Add the squidgate binary and its config
+
+Download a binary from the [releases](https://github.com/jacobalberty/authgate/releases), or build it. Squid runs it inside a Linux container:
+
 ```bash
-#!/bin/sh
-set -eu
-CAP_IF=${CAP_IFACE:-wg0}
-# Remove old rules
-iptables -t nat -D PREROUTING -i "$CAP_IF" -p tcp --dport 80  -j REDIRECT --to-port 3129 2>/dev/null || true
-iptables -t nat -D PREROUTING -i "$CAP_IF" -p tcp --dport 443 -j REDIRECT --to-port 3130 2>/dev/null || true
-# Insert new rules at the top
-iptables -t nat -I PREROUTING 1 -i "$CAP_IF" -p tcp --dport 80  -j REDIRECT --to-port 3129
-iptables -t nat -I PREROUTING 1 -i "$CAP_IF" -p tcp --dport 443 -j REDIRECT --to-port 3130
-exec sleep infinity
-```
-**Dockerfile** (`netns/Dockerfile`):
-```dockerfile
-FROM debian:12-slim
-RUN apt-get update && apt-get install -y iptables && rm -rf /var/lib/apt/lists/*
-COPY intercept-rules.sh /intercept-rules.sh
-ENTRYPOINT ["/bin/sh","/intercept-rules.sh"]
+mkdir -p squidgate
+(cd ../.. && CGO_ENABLED=0 GOOS=linux go build -o examples/intercept/squidgate/squidgate ./cmd/squidgate)
 ```
 
----
+Create `squidgate/squidgate.json` as described in the [squidgate documentation](../squidgate.md#configuration). Helpers run as the container's `proxy` user (uid 13), so let only that user read it:
 
-## 3  Squid Configuration
-Edit **`squid/conf/squid.conf`**:
-```conf
-### Intercept Listeners
-http_port 3129 intercept
-https_port 3130 intercept ssl-bump \
-    cert=/etc/squid/ssl_db/ca.pem \
-    generate-host-certificates=on \
-    dynamic_cert_mem_cache_size=8MB \
-    tls-dh=/etc/squid/conf/dhparam.pem
-
-### SSL-Bump Policy (peek + splice)
-acl step1 at_step SslBump1
-ssl_bump peek step1
-ssl_bump splice all    # change to "bump all" for full MITM
-
-### External ACL with squidgate
-external_acl_type group_acl ttl=30 %DATA %SRC /usr/local/bin/squidgate /etc/squidgate.json
-acl block_internet   external group_acl internet-block
-acl filter_internet  external group_acl internet-filter
-acl allow_internet   external group_acl internet-open
-
-### Domain and Download ACLs
-acl allow_sites        dstdomain "/etc/squid/policies/allowlist.txt"
-acl dangerous_download urlpath_regex -i "/etc/squid/policies/dangerous_ext.txt"
-
-### Policy Enforcement
-http_access deny  block_internet
-http_access deny  filter_internet !allow_sites
-http_access deny  filter_internet dangerous_download
-http_access allow allow_internet
-http_access deny all
-```
-
----
-
-## 4  compose.yaml
-```yaml
-version: "3.9"
-services:
-  # 1) namespace anchor with intercept rules
-  netns:
-    build: ./netns
-    cap_add: [ NET_ADMIN ]
-
-  # 2) Squid + squidgate binary
-  squid:
-    image: ghcr.io/jacobalberty/squid-docker:v6.12
-    network_mode: "service:netns"
-    restart: always
-    cap_add: [ NET_BIND_SERVICE ]
-    volumes:
-      - ./squid/conf:/conf
-      - ./squid/spool:/var/spool/squid
-      - ./squid/ssl_db:/var/spool/squid/ssl_db
-      - ./squid/log:/var/log/squid
-      - ./squidgate/squidgate:/usr/local/bin/squidgate:ro
-      - ./squidgate/squidgate.json:/etc/squidgate.json:ro
-    depends_on: [ netns ]
-
-  # 3) NetBird agent as exit node
-  netbird:
-    image: netbirdio/netbird:latest
-    network_mode: "service:netns"
-    cap_add: [ NET_ADMIN ]
-    environment:
-      - NB_TOKEN=YOUR_SERVICE_TOKEN
-    depends_on: [ netns ]
-```
-
----
-
-## 5  Build the squidgate Binary
-On your host with Go installed:
 ```bash
-mkdir -p output
-go build -o output/squidgate ./cmd/squidgate
-mv output/squidgate squidgate/squidgate
+sudo chown 13:13 squidgate/squidgate.json
+sudo chmod 400 squidgate/squidgate.json
 ```
 
 ---
 
-## 6  Generate CA & DH Parameters
+## 4  Create `.env`
+
 ```bash
-# SSL cert DB (MITM CA) persisted to ./squid/ssl_db
-docker compose run --rm squid \
-  /usr/lib/squid/security_file_certgen -s /var/spool/squid/ssl_db -M 8MB -c
-
-# DH parameters for TLS
-openssl dhparam -out ./squid/conf/dhparam.pem 2048
+# Setup key for the NetBird agent. This is not the API token from step 3.
+NB_SETUP_KEY=YOUR_SETUP_KEY
+# DNS servers that peers reach through this exit node, space separated
+DNS_SERVERS=
 ```
 
 ---
 
-## 7  Configure NetBird as Exit Node
-1. In the NetBird UI, go to **Peers**.
-2. Click the **⋮ menu** next to the desired peer and select **Set Up Exit Node**.
-3. Choose or create a **Distribution Group**, then add peers to it.
+## 5  Create the CA and Squid's directories
 
-Those peers’ Internet traffic will now flow through the intercepting Squid proxy.
+Squid needs a CA certificate to show its error page when it denies an HTTPS request. Unless you install the CA on clients, they see a certificate warning instead.
+
+```bash
+mkdir -p squid/ssl squid/spool squid/log
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=Squid CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -keyout key.pem -out cert.pem
+(umask 077 && cat cert.pem key.pem > squid/ssl/ca.pem)
+rm key.pem    # keep cert.pem if you want to install it on clients
+```
+
+Anyone with `ca.pem` can impersonate any website to clients that trust it. Keep it private.
+
+```bash
+docker run --rm -v "$PWD/squid:/q" --entrypoint sh ghcr.io/jacobalberty/squid-docker:v6.12 -c \
+  '/usr/lib/squid/security_file_certgen -c -s /q/spool/ssl_db -M 8MB && chown -R proxy:proxy /q/spool /q/log'
+```
 
 ---
 
-## 8  Launch and Test
+## 6  Launch and set up the exit node
+
 ```bash
 docker compose up -d
 ```
-- Tag a peer as **internet-filter** → only allow-listed domains load; dangerous downloads blocked.
-- Tag as **internet-open** → full access without restrictions.
 
-Reload Squid after policy changes:
+1. In the NetBird UI, go to **Peers**.
+2. Click the **⋮ menu** next to the new peer and select **Set Up Exit Node**.
+3. Choose or create a **Distribution Group**, then add peers to it.
+4. Make sure an access policy lets those peers reach the exit node. Redirected traffic arrives on TCP ports 3129 and 3130.
+
+---
+
+## 7  Check that it works
+
+From a peer in **internet-filter**:
+
 ```bash
-docker compose exec squid squid -k reconfigure
+curl -I https://www.debian.org    # allow-listed: works
+curl -I https://example.com       # fails
+```
+
+Both requests must appear in `squid/log/access.log` with the peer's NetBird IP. **If they don't, the traffic is not being intercepted.** Check that NetBird's interface in the container really is `wt0`, and set `CAP_IFACE` in `compose.yaml` if it isn't.
+
+After changing a policy file:
+
+```bash
+docker compose exec squid squid -k reconfigure -f /conf/squid.conf
 ```
 
 ---
 
-## 9  Extensions
-- Add file extensions in `squid/policies/dangerous_ext.txt` (`apk`, `dmg`, …).
-- Switch to `ssl_bump bump all` for full HTTPS MITM after distributing `ca.pem`.
-- Use `delay_pools` keyed on `group_acl` tags for bandwidth shaping.
+## 8  Limits
 
-Enjoy dynamic per-peer internet policies with Squidgate and Docker!
-
+- With HTTPS, Squid relies on the server name the client sends. A modified client can send an allow-listed name to some other server. The filter policy keeps ordinary software in bounds; it does not contain a determined user.
+- `dangerous_ext.txt` only applies to plain HTTP, because the path of an HTTPS request is encrypted. To cover HTTPS you need `ssl_bump bump all`, with the CA installed on every client.
+- Do not use the squidgate ACLs in `ssl_bump` rules. If a lookup fails there, Squid lets the connection through. In `http_access` it is denied.

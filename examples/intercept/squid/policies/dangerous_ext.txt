@@ -1,0 +1,2 @@
+# File extensions internet-filter peers may not download over plain HTTP.
+\.(exe|msi|bat|cmd|com|scr|ps1|vbs|jar|apk|dmg|pkg|iso)(\?|$)

@@ -1,0 +1,5 @@
+.env
+/squid/log/
+/squid/spool/
+/squid/ssl/
+/squidgate/
