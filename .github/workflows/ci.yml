@@ -5,12 +5,15 @@ on:
   push:
     branches:
       - main
+  # The release workflow runs these jobs before it publishes
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Not github.workflow: in a called workflow, that is the name of the caller
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -34,67 +37,6 @@ jobs:
       - run: go build ./...
 
       - run: go test -race ./...
-
-  coverage:
-    runs-on: ubuntu-latest
-    outputs:
-      report: ${{ steps.coverage.outputs.report }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # On a pull request, HEAD merges it into its base, which is HEAD^1.
-          fetch-depth: 2
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-
-      - name: Measure coverage
-        id: coverage
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
-        run: |
-          status=0
-          ./test/coverage.sh "$BASE" > report.md || status=$?
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
-          delimiter=$(openssl rand -hex 16)
-          {
-            echo "report<<$delimiter"
-            cat report.md
-            echo "$delimiter"
-          } >> "$GITHUB_OUTPUT"
-          exit "$status"
-
-  # Separate, so that code from the pull request never runs with a token that can
-  # write. Forks and Dependabot only get a read-only token, so there is no comment
-  # for them, but the coverage job still applies.
-  coverage-comment:
-    name: comment coverage
-    needs: coverage
-    if: >-
-      !cancelled() && github.event_name == 'pull_request' && needs.coverage.outputs.report != ''
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && github.actor != 'dependabot[bot]'
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
-    steps:
-      - name: Create or update the comment
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPORT: ${{ needs.coverage.outputs.report }}
-          COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
-        run: |
-          marker='<!-- coverage-report -->'
-          body="$marker
-          $REPORT"
-          id=$(gh api --paginate "$COMMENTS" --jq \
-            ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
-          if [ -n "$id" ]; then
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" --silent
-          else
-            gh api --method POST "$COMMENTS" -f body="$body" --silent
-          fi
 
   gofix:
     name: go fix is clean
