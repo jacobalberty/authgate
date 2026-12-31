@@ -1,30 +1,25 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
-	"strings"
 
 	"github.com/jacobalberty/authgate/internal/client/peers"
 )
 
 func main() {
-	ctx := context.Background()
-
-	if err := start(ctx, os.Stdin, os.Args[1:]); err != nil {
+	if err := start(context.Background(), os.Stdin, os.Stdout, os.Stderr, os.Args[1:]); err != nil {
 		panic(err)
 	}
 }
 
-func start(ctx context.Context, in io.Reader, args []string) error {
-	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
-	defer cancel()
-
+// start runs the helper until in is closed. Signals keep their default
+// behaviour of ending the process: there is no state to clean up, and a
+// blocked read from in could not be cancelled anyway.
+func start(ctx context.Context, in io.Reader, out, errOut io.Writer, args []string) error {
 	// Default filename for the configuration file
 	// This can be overridden by passing a filename as the first argument
 	filename := "squidgate.json"
@@ -45,44 +40,7 @@ func start(ctx context.Context, in io.Reader, args []string) error {
 		return err
 	}
 
-	scanner := bufio.NewScanner(in)
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			line := scanner.Text()
-			if line == "" {
-				continue
-			}
-
-			parts := strings.Fields(line)
-			if len(parts) != 2 {
-				fmt.Println("ERR")
-				continue
-			}
-
-			group, ip := parts[0], parts[1]
-			ok, err := nb.IsPeerInGroup(ctx, group, ip)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "error checking group:", err)
-				fmt.Println("ERR")
-				continue
-			}
-
-			if ok {
-				fmt.Println("OK")
-			} else {
-				fmt.Println("ERR")
-			}
-
-			if err := scanner.Err(); err != nil {
-				return err
-			}
-
-		}
-	}
-	return nil
+	return serve(ctx, in, out, errOut, nb)
 }
 
 // loadConfig loads the configuration for the NetBird API client.

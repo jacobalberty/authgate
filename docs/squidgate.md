@@ -2,7 +2,7 @@
 
 > Documentation for the `squidgate` integration (see `docs/squidgate.md`).
 
-A Squid external‑ACL helper in Go that checks user access with NetBird’s Zero Trust VPN by verifying peer IP and group membership. It returns `OK` or `ERR` for ACL enforcement.
+A Squid external‑ACL helper in Go that checks user access with NetBird’s Zero Trust VPN by verifying peer IP and group membership. It returns `OK`, `ERR` or `BH` for ACL enforcement (see [Replies](#replies)).
 
 ## Install
 
@@ -52,6 +52,24 @@ go build -o squidgate
    # 3) Deny all others
    http_access deny all
    ```
+
+   Squid splits ACL arguments on spaces, and by default reads a quoted argument as the name of a file. To use a group whose name contains a space, turn on quoted values around that line:
+
+   ```conf
+   configuration_includes_quoted_values on
+   acl contractors external group_acl "External Contractors"
+   configuration_includes_quoted_values off
+   ```
+
+## Replies
+
+| Reply | Meaning |
+|-------|---------|
+| `OK`  | The peer with this IP is in the group. |
+| `ERR` | The lookup succeeded and the peer is not in the group, or no peer has this IP. |
+| `BH`  | The request could not be evaluated. Squid does not cache this, and stops evaluating the rules without allowing the request. |
+
+`BH` is returned when the NetBird API fails or takes longer than 5 seconds, when the request is malformed, when the peer is awaiting approval or its login has expired, and when NetBird returns the peer without any groups. The last one usually means that the token is not allowed to read groups. The reason is written to stderr, which Squid puts in `cache.log`.
 
 ## Advanced Usage
 
