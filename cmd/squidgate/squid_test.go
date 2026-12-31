@@ -88,6 +88,8 @@ type squid struct {
 	exited chan struct{}
 	// apiDown makes the NetBird API fail.
 	apiDown atomic.Bool
+	// peers is what the NetBird API returns.
+	peers atomic.Pointer[string]
 }
 
 // startSquid runs Squid with these options for external_acl_type, and a helper
@@ -96,13 +98,14 @@ func startSquid(t *testing.T, options string, concurrency int, apiDown bool) *sq
 	t.Helper()
 	s := &squid{t: t, dir: t.TempDir(), exited: make(chan struct{})}
 	s.apiDown.Store(apiDown)
+	s.peers.Store(new(peersJSON))
 
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if s.apiDown.Load() {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		io.WriteString(w, peersJSON)
+		io.WriteString(w, *s.peers.Load())
 	}))
 	t.Cleanup(api.Close)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -277,6 +280,25 @@ func TestSquidAPIFailure(t *testing.T) {
 	}
 	s.expect(blockedPeer, allowRules, http.StatusForbidden)
 	s.expectRunning()
+}
+
+// TestSquidRestrictedToken covers tokens that may not see all peers. NetBird
+// answers those with 200 and a shorter list.
+func TestSquidRestrictedToken(t *testing.T) {
+	for name, peers := range map[string]string{
+		"no peers":       `[]`,
+		"only own peers": `[{"ip":"127.0.0.9","groups":[]}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := startSquid(t, withChannels, 50, true)
+			s.peers.Store(&peers)
+			s.apiDown.Store(false)
+			time.Sleep(1500 * time.Millisecond) // the failed first load is retried after 1s
+			s.expect(blockedPeer, denyOnly, http.StatusForbidden)
+			s.expect(openPeer, allowRules, http.StatusForbidden)
+			s.expectRunning()
+		})
+	}
 }
 
 // TestSquidConcurrencyMismatch turns concurrency on in only one of the two

@@ -131,7 +131,7 @@ func TestLoadsAtStartup(t *testing.T) {
 	called := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		called <- struct{}{}
-		w.Write([]byte("[]"))
+		w.Write([]byte(onePeer))
 	}))
 	defer srv.Close()
 	if _, err := NewDirectory(srv.URL, "t", DefaultTTL, t.Logf); err != nil {

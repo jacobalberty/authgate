@@ -20,6 +20,9 @@ func testClient(t *testing.T, root string, h http.HandlerFunc) *client {
 	return c
 }
 
+// onePeer is the shortest response that is accepted.
+const onePeer = `[{"ip":"100.64.0.1","groups":[{"name":"All"}]}]`
+
 func body(s string) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(s)) }
 }
@@ -69,6 +72,20 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+func TestFetchDetectsRestrictedToken(t *testing.T) {
+	for name, response := range map[string]string{
+		"no peers":             `[]`,
+		"null":                 `null`,
+		"peers without groups": `[{"ip":"100.64.0.1","groups":[]},{"ip":"100.64.0.2"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := testClient(t, "", body(response)).fetch(t.Context()); !errors.Is(err, ErrRestrictedToken) {
+				t.Errorf("got %v, want %v", err, ErrRestrictedToken)
+			}
+		})
+	}
+}
+
 func TestFetchReportsFailures(t *testing.T) {
 	status := func(code int) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }
@@ -81,7 +98,7 @@ func TestFetchReportsFailures(t *testing.T) {
 		"redirect": func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Location", "/elsewhere")
 			w.WriteHeader(http.StatusFound)
-			w.Write([]byte("[]"))
+			w.Write([]byte(onePeer))
 		},
 		"invalid JSON": body("<html>"),
 		"truncated":    body(`[{"ip":"100.64.0.1","groups":[{"name":"open"}`),
@@ -100,7 +117,7 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 	c := testClient(t, "", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/elsewhere" {
 			t.Error("redirect was followed")
-			w.Write([]byte("[]"))
+			w.Write([]byte(onePeer))
 			return
 		}
 		http.Redirect(w, r, "/elsewhere", http.StatusFound)
@@ -111,7 +128,7 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 }
 
 func TestFetchLimitsResponseSize(t *testing.T) {
-	c := testClient(t, "", body("["+strings.Repeat(" ", 1000)+"]"))
+	c := testClient(t, "", body(strings.Repeat(" ", 1000)+onePeer))
 	if _, err := c.fetch(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +166,7 @@ func TestEndpointPath(t *testing.T) {
 			if r.URL.Path != want {
 				t.Errorf("root %q: got path %q, want %q", root, r.URL.Path, want)
 			}
-			w.Write([]byte("[]"))
+			w.Write([]byte(onePeer))
 		})
 		if _, err := c.fetch(t.Context()); err != nil {
 			t.Fatal(err)

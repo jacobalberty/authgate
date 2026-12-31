@@ -40,6 +40,14 @@ go build -o squidgate
    | `ttl` | `"30s"` | How long peer data may be used, at least `"10s"`, see [Caching](#caching) |
    | `allow_insecure_http` | `false` | Allow plain HTTP, see below |
 
+   **The token must be able to read all peers and all groups.** Create a NetBird service user with the **Auditor** role and use its token: that role can read everything and change nothing. A token of a regular user only sees that user's own peers, and every request gets `BH`.
+
+   To check a token, make sure that this lists all your peers with their groups:
+
+   ```bash
+   curl -H "Authorization: Token YOUR_SERVICE_TOKEN" https://api.netbird.io/api/peers
+   ```
+
    The token can be used to call the NetBird API, so make the file readable only by the user Squid runs helpers as.
 
 2. Ensure `squidgate` is executable and in your PATH.
@@ -99,7 +107,7 @@ To turn on `concurrency`, change `squid.conf` and `squidgate.json` together. If 
 | `ERR` | The lookup succeeded and the peer is not in the group, or no peer has this IP. |
 | `BH`  | The request could not be evaluated. Squid does not cache this, and stops evaluating the rules without allowing the request. |
 
-`BH` is returned when the NetBird API fails or takes longer than 10 seconds and no recent data is left, when the request is malformed, when the peer is awaiting approval or its login has expired, and when NetBird returns the peer without any groups. The last one usually means that the token is not allowed to read groups. The reason is written to stderr, which Squid puts in `cache.log`.
+`BH` is returned when the NetBird API fails or takes longer than 10 seconds and no recent data is left, when the request is malformed, when the peer is awaiting approval or its login has expired, when NetBird returns the peer without any groups, and for every request when NetBird returns no peers with groups at all. The last two usually mean that the token is not allowed to read all peers and groups. The reason is written to stderr, which Squid puts in `cache.log`.
 
 ## Advanced Usage
 
