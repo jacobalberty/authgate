@@ -68,6 +68,12 @@ configuration_includes_quoted_values on
 acl spaced external group_acl "My Group"
 configuration_includes_quoted_values off
 
+# Everyone but blocked peers. If a failed lookup counted as "not in group", this
+# would let blocked peers in.
+acl deny_only urlpath_regex ^/deny-only$
+http_access deny deny_only blocked
+http_access allow deny_only
+
 http_access deny blocked
 http_access allow open
 http_access allow spaced
@@ -160,8 +166,14 @@ func (s *squid) log() string {
 	return string(b)
 }
 
-// get requests the origin through Squid from the given address.
-func (s *squid) get(from string) (int, error) {
+// Paths on the origin, which select the rules in squidConf.
+const (
+	allowRules = "/"
+	denyOnly   = "/deny-only"
+)
+
+// get requests a path on the origin through Squid from the given address.
+func (s *squid) get(from, path string) (int, error) {
 	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(from)}}
 	client := &http.Client{
 		Timeout: 30 * time.Second,
@@ -173,7 +185,7 @@ func (s *squid) get(from string) (int, error) {
 			},
 		},
 	}
-	resp, err := client.Get(s.origin)
+	resp, err := client.Get(s.origin + path)
 	if err != nil {
 		return 0, err
 	}
@@ -181,10 +193,10 @@ func (s *squid) get(from string) (int, error) {
 	return resp.StatusCode, nil
 }
 
-func (s *squid) expect(from string, want int) {
+func (s *squid) expect(from, path string, want int) {
 	s.t.Helper()
-	if got, err := s.get(from); err != nil || got != want {
-		s.t.Errorf("%s: got %d, %v, want %d", from, got, err, want)
+	if got, err := s.get(from, path); err != nil || got != want {
+		s.t.Errorf("%s %s: got %d, %v, want %d", from, path, got, err, want)
 	}
 }
 
@@ -219,11 +231,13 @@ func TestSquid(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := startSquid(t, tt.options, tt.concurrency, false)
-			s.expect(openPeer, http.StatusOK)
-			s.expect(blockedPeer, http.StatusForbidden)
-			s.expect(spacePeer, http.StatusOK)
-			s.expect(otherPeer, http.StatusForbidden)
-			s.expect(unknownPeer, http.StatusForbidden)
+			s.expect(openPeer, allowRules, http.StatusOK)
+			s.expect(blockedPeer, allowRules, http.StatusForbidden)
+			s.expect(spacePeer, allowRules, http.StatusOK)
+			s.expect(otherPeer, allowRules, http.StatusForbidden)
+			s.expect(unknownPeer, allowRules, http.StatusForbidden)
+			s.expect(otherPeer, denyOnly, http.StatusOK)
+			s.expect(blockedPeer, denyOnly, http.StatusForbidden)
 			s.expectRunning()
 		})
 	}
@@ -235,8 +249,8 @@ func TestSquidParallel(t *testing.T) {
 	for range 20 {
 		wg.Go(func() {
 			for range 20 {
-				s.expect(openPeer, http.StatusOK)
-				s.expect(blockedPeer, http.StatusForbidden)
+				s.expect(openPeer, allowRules, http.StatusOK)
+				s.expect(blockedPeer, allowRules, http.StatusForbidden)
 			}
 		})
 	}
@@ -248,19 +262,20 @@ func TestSquidParallel(t *testing.T) {
 // is remembered once the API works again.
 func TestSquidAPIFailure(t *testing.T) {
 	s := startSquid(t, withChannels, 50, true)
-	s.expect(openPeer, http.StatusForbidden)
-	s.expect(blockedPeer, http.StatusForbidden)
+	s.expect(openPeer, allowRules, http.StatusForbidden)
+	s.expect(blockedPeer, allowRules, http.StatusForbidden)
+	s.expect(blockedPeer, denyOnly, http.StatusForbidden)
 
 	s.apiDown.Store(false)
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		if got, _ := s.get(openPeer); got == http.StatusOK {
+		if got, _ := s.get(openPeer, allowRules); got == http.StatusOK {
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("access did not recover")
 		}
 	}
-	s.expect(blockedPeer, http.StatusForbidden)
+	s.expect(blockedPeer, allowRules, http.StatusForbidden)
 	s.expectRunning()
 }
 
@@ -276,8 +291,8 @@ func TestSquidConcurrencyMismatch(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := startSquid(t, tt.options, tt.concurrency, false)
-			s.expect(openPeer, http.StatusForbidden)
-			s.expect(openPeer, http.StatusForbidden)
+			s.expect(openPeer, allowRules, http.StatusForbidden)
+			s.expect(openPeer, allowRules, http.StatusForbidden)
 			s.expectRunning()
 			if !strings.Contains(s.log(), "concurrency") {
 				t.Error("cache.log does not explain the problem")
