@@ -36,7 +36,7 @@ services:
 
   # 3) NetBird agent as exit node
   netbird:
-    image: netbirdio/netbird:latest
+    image: netbirdio/netbird:0.86.1
     network_mode: "service:netns"
     restart: unless-stopped
     cap_add: [ NET_ADMIN ]
