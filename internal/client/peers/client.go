@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"time"
 )
 
@@ -28,6 +29,11 @@ var (
 	// peer is in at least the "All" group, so this indicates that the token is
 	// not allowed to read groups, not that the peer has none.
 	ErrNoGroups = errors.New("peer has no groups, check that the token can read groups")
+	// ErrRestrictedToken means that no groups were returned for any peer, or no
+	// peers at all. NetBird does not report an error to a token that may not see
+	// everything: it leaves out other users' peers, or the groups. Without this
+	// check, peers that were left out would count as not in any group.
+	ErrRestrictedToken = errors.New("the API returned no peers with groups, check that the token can read all peers and groups")
 	// ErrPeerNotUsable means the peer is awaiting approval or its login expired.
 	ErrPeerNotUsable = errors.New("peer is awaiting approval or its login has expired")
 	// ErrAmbiguousPeer means more than one peer has the requested IP.
@@ -108,6 +114,9 @@ func (c *client) fetch(ctx context.Context) (map[string]*peer, error) {
 	var list []apiPeer
 	if err := json.NewDecoder(io.LimitReader(resp.Body, c.maxBytes)).Decode(&list); err != nil {
 		return nil, fmt.Errorf("failed to decode peers: %w", err)
+	}
+	if !slices.ContainsFunc(list, func(p apiPeer) bool { return len(p.Groups) > 0 }) {
+		return nil, ErrRestrictedToken
 	}
 	return index(list), nil
 }
