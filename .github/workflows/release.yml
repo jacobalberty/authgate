@@ -17,6 +17,9 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 concurrency:
   group: release
   cancel-in-progress: false
@@ -70,28 +73,12 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "Releasing $v" >> "$GITHUB_STEP_SUMMARY"
 
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-
-      - run: go vet ./...
-
-      - run: go test -race ./...
-
-      - run: ./test/squid.sh
+  ci:
+    uses: ./.github/workflows/ci.yml
 
   release:
     name: Tag and publish release
-    needs: [version, test]
+    needs: [version, ci]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -126,7 +113,7 @@ jobs:
           go-version-file: go.mod
 
       # Builds the cross-platform binaries, then creates the GitHub release
-      # with a changelog (configured in .goreleaser.yml).
+      # with a changelog (configured in .goreleaser.yaml).
       - name: GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
