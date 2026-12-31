@@ -103,6 +103,9 @@ func TestIsPeerInGroupReportsFailures(t *testing.T) {
 		"unauthorized": status(http.StatusUnauthorized),
 		"rate limited": status(http.StatusTooManyRequests),
 		"server error": status(http.StatusInternalServerError),
+		"redirect": func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+		},
 		"invalid JSON": func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("<html>")) },
 		"truncated": func(w http.ResponseWriter, _ *http.Request) {
 			w.Write([]byte(`[{"ip":"100.64.0.1","groups":[{"name":"open"}`))
@@ -130,5 +133,31 @@ func TestRequestTimeout(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("took %v", d)
+	}
+}
+
+func TestEndpointPath(t *testing.T) {
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+
+	for root, want := range map[string]string{
+		"":         "/api/peers",
+		"/":        "/api/peers",
+		"/netbird": "/netbird/api/peers",
+	} {
+		c, err := New(srv.URL+root, "t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.GetPeersByIP(t.Context(), "100.64.0.1"); err != nil {
+			t.Fatal(err)
+		}
+		if path != want {
+			t.Errorf("root %q: got path %q, want %q", root, path, want)
+		}
 	}
 }

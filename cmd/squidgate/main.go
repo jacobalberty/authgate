@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +11,8 @@ import (
 
 func main() {
 	if err := start(context.Background(), os.Stdin, os.Stdout, os.Stderr, os.Args[1:]); err != nil {
-		panic(err)
+		fmt.Fprintln(os.Stderr, "squidgate:", err)
+		os.Exit(1)
 	}
 }
 
@@ -35,40 +35,9 @@ func start(ctx context.Context, in io.Reader, out, errOut io.Writer, args []stri
 	}
 
 	nb, err := peers.New(config.RootEndpoint, config.Token)
-
 	if err != nil {
 		return err
 	}
 
 	return serve(ctx, in, out, errOut, nb)
-}
-
-// loadConfig loads the configuration for the NetBird API client.
-func loadConfig(filen string) (*Config, error) {
-	// Load our config from the json in the file
-	if filen == "" {
-		return nil, fmt.Errorf("config file name is empty")
-	}
-	if _, err := os.Stat(filen); os.IsNotExist(err) {
-		return nil, fmt.Errorf("config file %s does not exist", filen)
-	}
-
-	file, err := os.Open(filen)
-	if err != nil {
-		return nil, fmt.Errorf("error opening config file %s: %w", filen, err)
-	}
-	defer file.Close()
-	var config Config
-	decoder := json.NewDecoder(file)
-	if err := decoder.Decode(&config); err != nil {
-		return nil, fmt.Errorf("error decoding config file %s: %w", filen, err)
-	}
-
-	return &config, nil
-
-}
-
-type Config struct {
-	RootEndpoint string `json:"root_endpoint"`
-	Token        string `json:"token"`
 }

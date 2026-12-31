@@ -43,12 +43,22 @@ type Client interface {
 	IsPeerInGroup(ctx context.Context, group string, ip netip.Addr) (bool, error)
 }
 
+// New returns a client for the NetBird management API at rootEP.
 func New(rootEP, token string) (Client, error) {
+	root, err := url.Parse(rootEP)
+	if err != nil {
+		return nil, err
+	}
 	return &client{
-		rootEndpoint: rootEP,
-		token:        token,
+		endpoint:      *root.JoinPath(peersEndpoint),
+		authorization: "Bearer " + token,
 		client: &http.Client{
 			Timeout: requestTimeout,
+			// The API does not redirect. Following one could send the token
+			// somewhere other than the configured endpoint.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,
 				DialContext:           (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
@@ -63,25 +73,20 @@ func New(rootEP, token string) (Client, error) {
 }
 
 type client struct {
-	rootEndpoint string
-	token        string
-	client       *http.Client
+	endpoint      url.URL
+	authorization string
+	client        *http.Client
 }
 
 func (c *client) GetPeersByIP(ctx context.Context, ip string) ([]Peer, error) {
-	u, err := url.Parse(c.rootEndpoint + peersEndpoint)
-	if err != nil {
-		return nil, err
-	}
-	q := u.Query()
-	q.Set("ip", ip)
-	u.RawQuery = q.Encode()
+	u := c.endpoint
+	u.RawQuery = url.Values{"ip": {ip}}.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", c.authorization)
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
